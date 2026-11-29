@@ -61,6 +61,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA raw TO crm_etl_lhg;
 
 - **A1, gênero pelo 1º nome:** `clientes.genero` (F/M) e `clientes.genero_fonte` (automo/nome), calculados em memória a partir de um dicionário de 1º nome por unidade, montado dos próprios cadastros do Automo (`crm-etl.genero.ts`). `sexo` passa a ser o valor bruto do Automo (MASCULINO, FEMININO, OUTRO). O 1º nome nunca vai para o raw.
 - **A7, CPFs genéricos:** lista fixa em `crm-etl.doc.ts` (`CPFS_GENERICOS`). Esses CPFs não viram doc_hash.
+- **Reservas, Guia e site:** `reservas.programada_guia` (reserva_programada_guia do Automo; true = Guia agendado, GUIA_SCHEDULED; false = imediato ou outro canal) e `reservas.valor_pago_site` (só no site, origem 4: soma dos lançamentos RESERVA "cabeça" de novo_lancamento, sem id_contapagarreceber e não excluídos — o valor PAGO, como no dashboard de Reservas; nulo nos outros canais). Com elas o CRM reproduz os canais do Analytics (GUIA_GO/GUIA_SCHEDULED, WEBSITE_IMMEDIATE/SCHEDULED).
 - **A3, motivo de exclusão do consumo:** `itens_consumo.motivo_exclusao` (`taxa`, `complemento`, `danificado` ou nulo = consumo real), pelo tipo de produto e pela descrição (`crm-etl.motivo.ts`; o Automo não tem flag para isso). `danificado`: reembolso de dano/perda (TAXA DE REEMBOLSO, copo quebrado, chave perdida, mau uso, alagamento; no LIV, copas rotas, sábanas manchadas, daño). `complemento`: ajuste de tarifa (COMPLEMENTO DE TARIFA, ajuste de app de entrega) e acessório a preço zero (ITENS EXTRAS/DIVERSOS, porción de limón). `taxa`: caução, empréstimo, estacionamento, taxa de piscina/arrumação e roupa de cama/banho extra cobrada. O item continua no valor da estadia e nos checksums.
 
 ## DDL proposta
@@ -186,6 +187,8 @@ CREATE TABLE raw.reservas (
   valor numeric(15,2),
   qtd_hospedes integer,
   antecedencia_dias integer,
+  programada_guia boolean NOT NULL,
+  valor_pago_site numeric(15,2),
   doc_hash text,
   doc_tipo text,
   doc_key_id text,

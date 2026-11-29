@@ -89,6 +89,8 @@ export interface LinhaReserva {
   valor: string | null;
   qtd_hospedes: number | null;
   doc: string | null;
+  programada_guia: boolean;
+  valor_pago_site: string | null;
 }
 
 // ── Linhas do raw ──────────────────────────────────────────────────────────
@@ -197,6 +199,10 @@ export interface RawReserva extends Hash {
   valor: string | null;
   qtd_hospedes: number | null;
   antecedencia_dias: number | null;
+  /** Guia agendado (reserva_programada_guia); false fora do Guia. */
+  programada_guia: boolean;
+  /** Site (origem 4): valor PAGO, como no dashboard de Reservas; nulo nos outros canais. */
+  valor_pago_site: string | null;
 }
 /** Conferência por dia comercial: o CRM recalcula das próprias tabelas e compara. */
 export interface ChecksumDia {
@@ -406,6 +412,8 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       qtd_hospedes: r.qtd_hospedes,
       antecedencia_dias:
         criada && inicio ? inicio.clone().startOf('day').diff(criada.clone().startOf('day'), 'days') : null,
+      programada_guia: !!r.programada_guia,
+      valor_pago_site: r.valor_pago_site ?? null,
       ...hash(r.doc),
     });
   }

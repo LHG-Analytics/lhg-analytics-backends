@@ -104,6 +104,9 @@ ORDER BY vl.id_locacaoapartamento, sei.id`;
 /**
  * Reservas: as ligadas às locações $1 e as com início na janela ($2 ≤ início < $3),
  * para pegar também canceladas e no-show (que não viram locação).
+ * programada_guia e valor_pago_site seguem o dashboard de Reservas
+ * (bookings-canais.sql.ts): Guia agendado × imediato e, no site (origem 4), o
+ * valor PAGO = lançamento RESERVA "cabeça" (sem id_contapagarreceber).
  */
 export const SQL_RESERVAS = `
 SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_cliente::text AS id_cliente,
@@ -113,7 +116,13 @@ SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_clie
        to_char(r.cancelada, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS cancelada,
        COALESCE(r.no_show, false) AS no_show,
        r.periodocontratado AS periodo, r.valorcontratado::numeric(15,2)::text AS valor,
-       r.qtd_hospedes, p.identificador AS doc
+       r.qtd_hospedes, p.identificador AS doc,
+       COALESCE(r.reserva_programada_guia, false) AS programada_guia,
+       CASE WHEN r.id_tipoorigemreserva = 4 THEN (
+         SELECT SUM(nl.valor) FROM novo_lancamento nl
+         WHERE nl.id_originado = r.id AND nl.tipolancamento = 'RESERVA'
+           AND nl.id_contapagarreceber IS NULL AND nl.dataexclusao IS NULL
+       )::numeric(15,2)::text END AS valor_pago_site
 FROM reserva r
 LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
 LEFT JOIN pessoapapel pp ON pp.id = r.id_cliente
