@@ -121,6 +121,7 @@ export const TABELAS_RAW: Record<'estadias' | 'pessoas' | 'clientes' | 'itens' |
       c('quantidade', 'numeric(15,3)'),
       c('valor_unitario', 'numeric(15,2)'),
       c('valor_total', 'numeric(15,2)'),
+      c('motivo_exclusao', 'text', true), // A3: taxa/complemento/danificado (crm-etl.motivo.ts)
       c('lancado_em', 'timestamptz', true),
     ],
   },

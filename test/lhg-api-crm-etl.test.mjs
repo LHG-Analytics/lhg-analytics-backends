@@ -482,3 +482,79 @@ describe("TLS com o certificado raiz do CRM", () => {
     assert.deepEqual(o.ssl, { ca: PEM, rejectUnauthorized: true, servername: "aws-0-x.pooler.supabase.com" });
   });
 });
+
+describe("A3: motivo de exclusão do consumo", () => {
+  const mot = require("../lhg-api/dist/crm-etl/crm-etl.motivo.js");
+  // Itens reais do Automo das 6 unidades (levantamento de 29/11/2026).
+  const casos = [
+    // danificado
+    ["TAXAS DE REEMBOLSOS", "TAXA DE REEMBOLSO COPO QUEBRADO", 2500, "danificado"],
+    ["TAXAS DE REEMBOLSOS", "TAXA DE REEMOLSO CHINELO", 5000, "danificado"], // grafia da Altana
+    ["OUTROS SERVICOS", "CHAVE PERDIDA", 2000, "danificado"],
+    ["ITENS EXTRAS", "CHAVE PERDIDA1", 2000, "danificado"],
+    ["DIVERSOS", "TAXA DE MAU USO", 5000, "danificado"],
+    ["DIVERSOS", "TAXA DE ALAGAMENTO", 2500, "danificado"],
+    ["DIVERSOS", "CHAVE OU CHAVEIRO", 2500, "danificado"],
+    ["16 - CONVENIENCIA E HIGIENE", "COPO TULIPA QUEBRA", 1300, "danificado"],
+    ["SERVICOS", "TAXA DE REPARACAO", 5000, "danificado"],
+    ["OTROS", "COPAS ROTAS", 300, "danificado"],
+    ["OTROS", "SABANAS MANCHADAS DE $5", 500, "danificado"],
+    ["OTROS", "ALFOMBRA MOJADA $10", 1000, "danificado"],
+    ["OTROS", "DAÑO EN PISCINA", 2500, "danificado"],
+    ["OTROS", "PORTON DAÑADO", 2500, "danificado"],
+    // complemento
+    ["SERVICOS", "COMPLEMENTO DE TARIFA", 100, "complemento"],
+    ["OUTROS", "COMPLEMENTO DE TARIFA", 100, "complemento"],
+    ["SERVICOS", "APP DE ENTREGA AJUSTE", 96, "complemento"],
+    ["ITENS EXTRAS", "TACA VINHO EXTRA", 0, "complemento"],
+    ["ITENS EXTRAS", "COPO COM GELO", 0, "complemento"],
+    ["DIVERSOS", "SACA ROLHAS", 0, "complemento"],
+    ["EMPRESTIMO", "COPO EMPRESTIMO", 0, "complemento"],
+    ["EMPRESTIMO", "TALHER EMPRESTIMO (GARFO E FACA)", 0, "complemento"],
+    ["CAUCAO", "CAUCAO SACA ROLHA", 4253, "taxa"],
+    ["OTROS", "PORCION DE LIMON", 0, "complemento"],
+    // taxa
+    ["CAUCAO", "CAUCAO CONTROLE DE TV", 0, "taxa"],
+    ["CAUCAO", "CAUCAO TOALHA DE BANHO EXTRA", 5000, "taxa"],
+    ["ITENS EXTRAS", "CAUCAO CONTROLE DE TV", 0, "taxa"],
+    ["EMPRESTIMO", "EDREDON EMPRESTIMO", 0, "taxa"],
+    ["SOUVENIRS", "CINZEIRO EMPRESTIMO", 0, "taxa"],
+    ["OUTROS SERVICOS", "ESTACIONAMENTO 12 HRS", 2500, "taxa"],
+    ["SERVICOS", "TAXA DE PISCINA", 20000, "taxa"],
+    ["DIVERSOS", "TAXA ARRUMACAO EXTRA", 1500, "taxa"],
+    ["ITENS EXTRAS", "TOALHA DE BANHO EXTRA", 5000, "taxa"],
+    // consumo real (nulo)
+    ["02 - CERVEJAS", "HEINEKEN LONG NECK", 1800, null],
+    ["08 - ADICIONAIS", "BALDE DE GELO", 1500, null],
+    ["08 - ADICIONAIS", "BULE DE CAFE CORTESIA", 0, null],
+    ["RESERVAS", "SERVICO DECORACAO ROMANTICA", 30000, null],
+    ["PACOTE DE PRODUTOS", "SERVICO LUSH RELAX (SITE)", 3700, null],
+    ["ITENS EXTRAS", "TACA VINHO EXTRA", 94, null], // cobrada: não é acessório grátis
+    ["ITENS EXTRAS", "CINZEIRO EXTRA", 1500, null],
+    ["SOUVENIRS", "TACAS VENDA", 3100, null],
+    ["OTROS", "KIT DENTAL", 250, null],
+  ];
+  for (const [tipo, produto, preco, esperado] of casos) {
+    test(`${produto} (${tipo}, ${preco}¢) → ${esperado}`, () => {
+      assert.equal(mot.motivoExclusao(tipo, produto, preco), esperado);
+    });
+  }
+
+  test("só valores aceitos pelo CHECK do CRM", () => {
+    assert.deepEqual([...mot.MOTIVOS_EXCLUSAO], ["taxa", "complemento", "danificado"]);
+  });
+
+  test("transformar: o item ganha o motivo e continua no consumo da estadia", () => {
+    const ent = entrada(cpfGerado(), cpfGerado());
+    ent.itens.push({ loc: "5002", id_item: "9", id_item_pai: null, id_pacote: null, produto_id: "19", produto: "COMPLEMENTO DE TARIFA", tipo: "SERVICOS", quantidade: "10", preco: "1.00", lancado: null });
+    const lote = tr.transformar(ent);
+    const it = (id) => lote.itens.find((i) => i.id_item === id);
+    assert.equal(it("9").motivo_exclusao, "complemento");
+    assert.equal(it("1").motivo_exclusao, null);
+    assert.equal(lote.estadias.find((x) => x.id_estadia === "5001").valor_consumo, "141.00"); // 131 + 10
+  });
+
+  test("raw.itens_consumo tem a coluna motivo_exclusao", () => {
+    assert.ok(raw.TABELAS_RAW.itens.colunas.some((c) => c.nome === "motivo_exclusao"));
+  });
+});
