@@ -11,34 +11,83 @@ const app = express();
 // aos seus healthchecks de liveness, que NÃO tocam banco (uma oscilação do
 // Supabase/AUTOMO não pode fazer o Render reiniciar a instância em loop).
 // A resposta não traz versão, host nem detalhe interno.
+//
+// LENTO não é PARADO. No warmup do boot o lhg-api passa minutos com o event
+// loop ocupado e responde devagar; em 28/11/2026 um probe de 2 s reprovou o
+// health por ~1 min e o Render reiniciou a instância inteira (502 em produção).
+// Por isso os alvos são sondados EM SEGUNDO PLANO e o /health responde na hora,
+// com o último estado de cada um:
+//   - respondeu 200                         → ok
+//   - erro explícito (≠ 200, conexão recusada) → down NA HORA (como antes)
+//   - sem resposta no prazo (lento)         → "slow", que ainda conta como vivo
+//     enquanto o último 200 tiver menos de HEALTH_STALE_MS; passou disso é
+//     processo travado → down
+//   - nunca respondeu 200 (boot)            → down: o Render só manda tráfego
+//     para a instância nova depois que os dois processos responderem.
 // ============================================================================
-const HEALTH_TIMEOUT_MS = 2000;
+// As variáveis existem só para os testes.
+const num = (v, padrao) => (Number(v) > 0 ? Number(v) : padrao);
+const HEALTH_PROBE_INTERVAL_MS = num(process.env.HEALTH_PROBE_INTERVAL_MS, 5000);
+const HEALTH_PROBE_TIMEOUT_MS = num(process.env.HEALTH_PROBE_TIMEOUT_MS, 10000);
+const HEALTH_STALE_MS = num(process.env.HEALTH_STALE_MS, 120000);
 // Os dois alvos são LIVENESS e não tocam banco: o /api/health do auth só
 // responde {status:'ok'} e o /health do lhg-api só lê o registro ESTÁTICO de
-// unidades (sem pool, sem query). As variáveis existem só para os testes.
+// unidades (sem pool, sem query).
 const HEALTH_TARGETS = {
   auth: process.env.HEALTH_AUTH_URL || "http://127.0.0.1:3005/api/health",
   api: process.env.HEALTH_API_URL || "http://127.0.0.1:3010/health",
 };
 
+/** Uma sondagem: "ok" (200), "lento" (sem resposta no prazo) ou "erro". */
 function probe(url) {
   return new Promise((resolve) => {
-    const req = http.get(url, { timeout: HEALTH_TIMEOUT_MS }, (res) => {
+    let fim = false;
+    const responder = (r) => {
+      if (!fim) {
+        fim = true;
+        resolve(r);
+      }
+    };
+    const req = http.get(url, { timeout: HEALTH_PROBE_TIMEOUT_MS }, (res) => {
       res.resume(); // descarta o corpo
-      resolve(res.statusCode === 200);
+      responder(res.statusCode === 200 ? "ok" : "erro");
     });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      responder("lento");
+      req.destroy();
+    });
+    req.on("error", () => responder("erro"));
   });
 }
 
-app.get("/health", async (_req, res) => {
-  const names = Object.keys(HEALTH_TARGETS);
-  const results = await Promise.all(names.map((n) => probe(HEALTH_TARGETS[n])));
+// Último resultado e hora do último 200 de cada alvo.
+const healthState = Object.fromEntries(
+  Object.keys(HEALTH_TARGETS).map((n) => [n, { ultimo: null, ultimoOk: null }])
+);
+
+// Uma sondagem por vez por alvo: a próxima só sai depois que a anterior acabar.
+function vigiar(nome) {
+  probe(HEALTH_TARGETS[nome]).then((r) => {
+    const s = healthState[nome];
+    s.ultimo = r;
+    if (r === "ok") s.ultimoOk = Date.now();
+    setTimeout(() => vigiar(nome), HEALTH_PROBE_INTERVAL_MS).unref();
+  });
+}
+Object.keys(HEALTH_TARGETS).forEach(vigiar);
+
+/** "ok", "slow" (lento, mas com um 200 recente) ou "down". */
+function situacao({ ultimo, ultimoOk }) {
+  if (ultimo === "ok") return "ok";
+  if (ultimo === "lento" && ultimoOk !== null && Date.now() - ultimoOk < HEALTH_STALE_MS) return "slow";
+  return "down";
+}
+
+app.get("/health", (_req, res) => {
   const checks = Object.fromEntries(
-    names.map((n, i) => [n, results[i] ? "ok" : "down"])
+    Object.entries(healthState).map(([n, s]) => [n, situacao(s)])
   );
-  const ok = results.every(Boolean);
+  const ok = Object.values(checks).every((c) => c !== "down");
   res.set("Cache-Control", "no-store");
   res.status(ok ? 200 : 503).json({ status: ok ? "ok" : "down", checks });
 });
