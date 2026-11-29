@@ -237,10 +237,18 @@ export class OutboxWorker {
     }
   }
 
-  /** Uma passada: reserva, envia e registra. Devolve quantas linhas tratou. */
+  /**
+   * Uma passada: reserva, envia e registra. Devolve quantas linhas tratou.
+   * Os avisos do lote vão EM PARALELO (cada um com o timeout de 5 s): um
+   * sistema lento não atrasa o aviso dos outros.
+   */
   async rodarUmaVez(): Promise<number> {
     const linhas = await this.reservar();
-    for (const l of linhas) await this.tratar(l);
+    const r = await Promise.allSettled(linhas.map((l) => this.tratar(l)));
+    const falha = r.find(
+      (x): x is PromiseRejectedResult => x.status === 'rejected',
+    );
+    if (falha) throw falha.reason;
     return linhas.length;
   }
 

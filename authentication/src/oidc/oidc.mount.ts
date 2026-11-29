@@ -37,6 +37,7 @@ import {
   renderError,
 } from './oidc-pages';
 import { OidcLogoutService } from './oidc-logout.service';
+import { criarDespachante } from './oidc-despachante';
 import { lerMaxHoras, OutboxWorker } from './oidc-outbox';
 import { limitadorDoOidc } from './oidc-rate-limit';
 import { filtroDoToken, registrarLogsDoToken } from './oidc-token-auth';
@@ -312,22 +313,22 @@ export function origensDosFormularios(
   return origens;
 }
 
-/** Agenda o envio dos avisos de logout do Outbox (uma passada por vez). */
+/**
+ * Envio dos avisos de logout do Outbox (uma passada por vez): NA HORA, quando
+ * um aviso é gravado (Sair, troca de senha, inativação, retirada de flag), e a
+ * cada OUTBOX_MS para as novas tentativas das falhas.
+ */
 function agendarOutbox(app: INestApplication, worker: OutboxWorker) {
   const logger = new Logger('OIDC');
-  let rodando = false;
-  const timer = setInterval(() => {
-    if (rodando) return;
-    rodando = true;
-    worker
-      .rodarUmaVez()
-      .catch((e) =>
-        logger.error(
-          `ALERTA oidc: worker do Outbox falhou (${(e as Error)?.name ?? 'erro'})`,
-        ),
-      )
-      .finally(() => (rodando = false));
-  }, OUTBOX_MS);
+  const passada = criarDespachante(
+    () => worker.rodarUmaVez(),
+    (e) =>
+      logger.error(
+        `ALERTA oidc: worker do Outbox falhou (${(e as Error)?.name ?? 'erro'})`,
+      ),
+  );
+  app.get(OidcLogoutService, { strict: false })?.definirEnvioImediato(passada);
+  const timer = setInterval(passada, OUTBOX_MS);
   timer.unref();
   app.getHttpServer().on('close', () => clearInterval(timer));
 }
