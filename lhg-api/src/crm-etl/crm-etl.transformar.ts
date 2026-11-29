@@ -9,6 +9,7 @@ import { TenantConfig } from '../tenant/tenant.interfaces';
 import { docHash, normalizarDocumento, TipoDocumento } from './crm-etl.doc';
 import { ehPacote, grupoDoItem } from './crm-etl.grupos';
 import { FonteGenero, Genero, generoDe } from './crm-etl.genero';
+import { MotivoExclusao, motivoExclusao } from './crm-etl.motivo';
 
 export interface UnidadeCrm {
   slug: string;
@@ -169,6 +170,8 @@ export interface RawItem {
   quantidade: string;
   valor_unitario: string;
   valor_total: string;
+  /** A3: o CRM tira do consumo real (Top itens); continua no valor da estadia. */
+  motivo_exclusao: MotivoExclusao | null;
   lancado_em: string | null;
 }
 export interface RawPacote {
@@ -310,6 +313,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       quantidade: String(Number(i.quantidade)),
       valor_unitario: reais(preco),
       valor_total: reais(total),
+      motivo_exclusao: motivoExclusao(i.tipo, i.produto, preco),
       lancado_em: isoLocal(i.lancado, un.fuso),
     });
     if (pacote)
