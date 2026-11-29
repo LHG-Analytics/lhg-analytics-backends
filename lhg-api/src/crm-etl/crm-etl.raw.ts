@@ -157,6 +157,8 @@ export const TABELAS_RAW: Record<'estadias' | 'pessoas' | 'clientes' | 'itens' |
       c('valor', 'numeric(15,2)', true),
       c('qtd_hospedes', 'integer', true),
       c('antecedencia_dias', 'integer', true),
+      c('programada_guia', 'boolean'), // Guia agendado (GUIA_SCHEDULED) × imediato (GUIA_GO)
+      c('valor_pago_site', 'numeric(15,2)', true), // site: valor PAGO (lançamento RESERVA "cabeça")
       ...hash,
     ],
   },
