@@ -558,3 +558,38 @@ describe("A3: motivo de exclusão do consumo", () => {
     assert.ok(raw.TABELAS_RAW.itens.colunas.some((c) => c.nome === "motivo_exclusao"));
   });
 });
+
+describe("reservas: Guia agendado e valor pago do site", () => {
+  test("SQL lê reserva_programada_guia e o lançamento RESERVA cabeça só no site", () => {
+    const sql = require("../lhg-api/dist/crm-etl/crm-etl.sql.js").SQL_RESERVAS;
+    assert.match(sql, /COALESCE\(r\.reserva_programada_guia, false\) AS programada_guia/);
+    assert.match(sql, /WHEN r\.id_tipoorigemreserva = 4 THEN/);
+    assert.match(sql, /nl\.tipolancamento = 'RESERVA'/);
+    assert.match(sql, /nl\.id_contapagarreceber IS NULL AND nl\.dataexclusao IS NULL/);
+  });
+
+  test("transformar repassa programada_guia e valor_pago_site", () => {
+    const ent = entrada(cpfGerado(), cpfGerado());
+    ent.reservas[0] = { ...ent.reservas[0], canal: "RESERVA_API", valor_pago_site: "312.50", programada_guia: false };
+    ent.reservas[1] = { ...ent.reservas[1], canal: "GUIA_DE_MOTEIS", valor_pago_site: null, programada_guia: true };
+    const lote = tr.transformar(ent);
+    const r = (id) => lote.reservas.find((x) => x.id_reserva === id);
+    assert.equal(r("70").valor_pago_site, "312.50");
+    assert.equal(r("70").programada_guia, false);
+    assert.equal(r("71").valor_pago_site, null);
+    assert.equal(r("71").programada_guia, true);
+  });
+
+  test("linha antiga sem os campos: programada_guia false e valor_pago_site nulo", () => {
+    const lote = tr.transformar(entrada(cpfGerado(), cpfGerado()));
+    for (const x of lote.reservas) {
+      assert.equal(x.programada_guia, false);
+      assert.equal(x.valor_pago_site, null);
+    }
+  });
+
+  test("raw.reservas tem as duas colunas", () => {
+    const nomes = raw.TABELAS_RAW.reservas.colunas.map((c) => c.nome);
+    assert.ok(nomes.includes("programada_guia") && nomes.includes("valor_pago_site"));
+  });
+});
