@@ -891,11 +891,26 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
     expect((await refresh(pote)).status).toBe(200);
     const p2 = new Pote(); // depois do refresh acima, o pote tem o refresh novo
     p2.guardar(await refresh(pote));
+    const me = (p: Pote) =>
+      request(srv).get('/api/me').set('Cookie', p.header());
+    expect((await me(p2)).status).toBe(200);
+    // O iat do JWT é em segundos e um token do MESMO segundo da revogação vale:
+    // espera virar o segundo para o access_token acima ser "anterior".
+    await new Promise((ok) => setTimeout(ok, 1100));
     const r = await backchannel(
       await logoutToken({ sub: u.publicId, sid: 'sid-x' }),
     );
     expect(r.status).toBe(200);
     expect(r.text).toBe('');
+    // Sessões revogadas a partir de agora: o access_token já emitido cai (401),
+    // em vez de valer até expirar.
+    const marcado = await db.user.findUniqueOrThrow({ where: { id: u.id } });
+    expect(marcado.sessoesRevogadasEm).toBeInstanceOf(Date);
+    expect((await me(p2)).status).toBe(401);
+    // Um login NOVO depois do Sair vale normalmente.
+    const p3 = new Pote();
+    await entrarPeloHub(p3, u.email);
+    expect((await me(p3)).status).toBe(200);
     expect(r.headers['cache-control']).toBe('no-store');
     expect((await refresh(p2)).status).toBe(401);
     const [ev] = await db.auditEvent.findMany({
