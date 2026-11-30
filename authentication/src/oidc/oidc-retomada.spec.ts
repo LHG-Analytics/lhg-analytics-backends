@@ -86,5 +86,9 @@ describe('anti login-CSRF da retomada (envioDaTelaDeLogin)', () => {
     ).toBe(false);
     expect(envioDaTelaDeLogin({ origin: 'null' }, O)).toBe(false);
     expect(envioDaTelaDeLogin({}, O)).toBe(false);
+    // sem Sec-Fetch-Site e sem Origin, com Referer de OUTRO site
+    expect(
+      envioDaTelaDeLogin({ referer: 'https://atacante.invalid/pagina' }, O),
+    ).toBe(false);
   });
 });
