@@ -2,6 +2,7 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { UserUnit } from '@prisma/client';
 import * as request from 'supertest';
+import { HubAdminGuard } from '../auth/guards/hub-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UnitsGuard } from '../auth/guards/units.guard';
@@ -28,6 +29,8 @@ describe('POST/PATCH /users: unidades válidas = enum do Prisma', () => {
       .overrideGuard(RolesGuard)
       .useValue(liberado)
       .overrideGuard(UnitsGuard)
+      .useValue(liberado)
+      .overrideGuard(HubAdminGuard)
       .useValue(liberado)
       .compile();
 
