@@ -24,7 +24,8 @@ export const html = (s: unknown) =>
  * afeta relatórios): ele existe para acrescentar, por resposta, o hash do
  * script inline das páginas que se enviam sozinhas (logout sem sessão,
  * form_post, saída direta com id_token_hint). O style-src libera só o hash
- * do <style> fixo das páginas, sem 'unsafe-inline'.
+ * do <style> fixo das páginas, sem 'unsafe-inline'. O font-src libera só a própria
+ * origem (as fontes da marca em /oidc/fontes).
  */
 /**
  * Origens https EXATAS (sem caminho, sem curinga), separadas por vírgula.
@@ -60,6 +61,7 @@ export function cspDoOidc(origensDosFormularios: string[]): string {
     "default-src 'none'",
     "script-src 'report-sample'",
     `style-src ${sha256(ESTILO)}`,
+    "font-src 'self'",
     "img-src 'self' data:",
     `form-action 'self' ${destinos}`.trim(),
     "frame-ancestors 'none'",
@@ -67,39 +69,48 @@ export function cspDoOidc(origensDosFormularios: string[]): string {
   ].join('; ');
 }
 
+/** Fontes do manual (Anton e Archivo, subconjunto latino, SIL OFL), servidas pelo próprio login central. */
+const FONTES = '/auth/oidc/fontes';
+
 /**
- * Visual do HUB (direção A): fundo em gradiente roxo (#4A3059) com um
- * mosaico suave feito só com CSS, cartão central claro ou escuro conforme o
- * aparelho, marca LHG | HUB em SVG inline e fonte do sistema (nada externo,
- * por causa do CSP). Texto FIXO: o hash dele vai no style-src.
+ * Visual do HUB nas cores e fontes do manual da marca Hospitalidade
+ * Subversiva (V1.0): fundo claro (#F4F4F4) ou preto (#0D0D0D) conforme o
+ * aparelho, com o mosaico suave e um brilho roxo (#9966CC) feitos só com CSS;
+ * cartão branco ou grafite; botão roxo com texto PRETO (4,74:1; o branco dá
+ * 4,10:1 e não passa no AA); títulos em Anton (caixa alta) e texto em
+ * Archivo, servidas pelo próprio login central (font-src 'self', nada
+ * externo); marca LHG | HUB em SVG inline. Texto FIXO: o hash dele vai no
+ * style-src.
  */
-const ESTILO = `:root{color-scheme:light dark;--roxo:#4A3059;--roxo-claro:#6B4A80;--cartao:#fff;--texto:#1f1a24;--suave:#5f5868;--borda:#d9d2e0;--campo:#fff;--marca:#4A3059}
-@media (prefers-color-scheme:dark){:root{--cartao:#221a29;--texto:#f2eef5;--suave:#b6aec0;--borda:#3d3248;--campo:#2b2233;--marca:#d9c2ea}}
+const ESTILO = `@font-face{font-family:Anton;font-style:normal;font-weight:400;font-display:swap;src:url(${FONTES}/anton-latin.woff2) format("woff2")}
+@font-face{font-family:Archivo;font-style:normal;font-weight:400 900;font-display:swap;src:url(${FONTES}/archivo-latin.woff2) format("woff2")}
+:root{color-scheme:light dark;--roxo:#9966CC;--sobre-roxo:#0D0D0D;--fundo:#F4F4F4;--mosaico:rgba(13,13,13,.035);--brilho:rgba(153,102,204,.22);--cartao:#fff;--texto:#0D0D0D;--suave:#4D4D4D;--borda:#C0C0C0;--campo:#fff;--marca:#0D0D0D;--sombra:rgba(13,13,13,.16)}
+@media (prefers-color-scheme:dark){:root{--fundo:#0D0D0D;--mosaico:rgba(255,255,255,.035);--brilho:rgba(153,102,204,.32);--cartao:#161616;--texto:#fff;--suave:#C0C0C0;--borda:#3a3a3a;--campo:#0D0D0D;--marca:#fff;--sombra:rgba(0,0,0,.55)}}
 *{box-sizing:border-box}
-html{background:#4A3059}
-body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--texto);margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background-color:#4A3059;background-image:linear-gradient(45deg,rgba(255,255,255,.035) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.035) 75%),linear-gradient(45deg,rgba(255,255,255,.035) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.035) 75%),linear-gradient(160deg,#5c3a70 0%,#4A3059 45%,#2c1a37 100%);background-size:56px 56px,56px 56px,100% 100%;background-position:0 0,28px 28px,0 0;background-attachment:fixed}
-main{width:100%;max-width:380px;background:var(--cartao);border-radius:16px;padding:28px 24px;box-shadow:0 18px 48px rgba(20,8,28,.45)}
+html{background:var(--fundo)}
+body{font-family:Archivo,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--texto);margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background-color:var(--fundo);background-image:linear-gradient(45deg,var(--mosaico) 25%,transparent 25%,transparent 75%,var(--mosaico) 75%),linear-gradient(45deg,var(--mosaico) 25%,transparent 25%,transparent 75%,var(--mosaico) 75%),radial-gradient(ellipse at 50% 0%,var(--brilho) 0%,transparent 60%);background-size:56px 56px,56px 56px,100% 100%;background-position:0 0,28px 28px,0 0;background-attachment:fixed}
+main{width:100%;max-width:380px;background:var(--cartao);border:1px solid var(--borda);border-radius:16px;padding:28px 24px;box-shadow:0 18px 48px var(--sombra)}
 .marca{display:block;margin:0 0 22px;color:var(--marca);height:24px;width:auto}
-h1{font-size:1.3rem;margin:0 0 12px;line-height:1.3}p{line-height:1.5;margin:0 0 12px}
+h1{font-family:Anton,Impact,"Arial Narrow",sans-serif;font-weight:400;font-size:1.75rem;text-transform:uppercase;letter-spacing:.01em;margin:0 0 12px;line-height:1.08}p{line-height:1.5;margin:0 0 12px}
 .saindo{text-align:center;padding:12px 0 4px}.saindo .marca{margin:0 auto 22px}
-.spinner{width:40px;height:40px;margin:4px auto 18px;border-radius:50%;border:4px solid var(--borda);border-top-color:var(--roxo-claro);animation:girar .8s linear infinite}
-@media (prefers-color-scheme:dark){.spinner{border-top-color:#c7a9dc}}
+.spinner{width:40px;height:40px;margin:4px auto 18px;border-radius:50%;border:4px solid var(--borda);border-top-color:var(--roxo);animation:girar .8s linear infinite}
 @media (prefers-reduced-motion:reduce){.spinner{animation-duration:2.4s}}
 @keyframes girar{to{transform:rotate(360deg)}}
 label{display:block;margin:14px 0 6px;font-size:.9rem;color:var(--suave)}
-input{width:100%;padding:10px 12px;font-size:1rem;border:1px solid var(--borda);border-radius:8px;background:var(--campo);color:var(--texto)}
-button{width:100%;margin-top:14px;padding:12px;font-size:1rem;font-weight:600;border-radius:8px;cursor:pointer;border:1px solid var(--roxo);background:var(--roxo);color:#fff}
+input{width:100%;padding:10px 12px;font-size:1rem;font-family:inherit;border:1px solid var(--borda);border-radius:8px;background:var(--campo);color:var(--texto)}
+input:focus{border-color:var(--roxo);outline:none;box-shadow:0 0 0 3px rgba(153,102,204,.35)}
+button{width:100%;margin-top:14px;padding:12px;font-size:1rem;font-family:inherit;font-weight:700;border-radius:8px;cursor:pointer;border:1px solid var(--roxo);background:var(--roxo);color:var(--sobre-roxo)}
 button.secundario{background:transparent;color:var(--texto);border-color:var(--borda)}
-button:focus-visible,a:focus-visible{outline:3px solid #c7a9dc;outline-offset:2px}
-a{color:inherit}
+button:focus-visible,a:focus-visible{outline:3px solid var(--roxo);outline-offset:2px}
+a{color:inherit;text-decoration-color:var(--roxo);text-decoration-thickness:2px;text-underline-offset:3px}
 .erro{background:#fde8e8;color:#8f1d1d;padding:10px 12px;border-radius:8px;font-size:.9rem}
 .aviso{color:var(--suave);font-size:.8rem;margin-top:16px}form.inline{margin:0}
-label.lembrar{display:flex;align-items:center;gap:8px;color:var(--texto)}label.lembrar input{width:auto;margin:0}label.lembrar+.aviso{margin-top:4px}
+label.lembrar{display:flex;align-items:center;gap:8px;color:var(--texto)}label.lembrar input{width:auto;margin:0;accent-color:var(--roxo)}label.lembrar+.aviso{margin-top:4px}
 [hidden]{display:none!important}
-a.botao{display:block;box-sizing:border-box;width:100%;margin-top:14px;padding:12px;font-size:1rem;font-weight:600;text-align:center;text-decoration:none;border-radius:8px;border:1px solid var(--borda);color:var(--texto)}
+a.botao{display:block;box-sizing:border-box;width:100%;margin-top:14px;padding:12px;font-size:1rem;font-weight:700;text-align:center;text-decoration:none;border-radius:8px;border:1px solid var(--borda);color:var(--texto)}
 .ou{text-align:center;color:var(--suave);font-size:.85rem;margin:18px 0 0}
 .dados{margin:0 0 6px;padding:12px 14px;border:1px solid var(--borda);border-radius:10px;font-size:.92rem}
-.dados dt{color:var(--suave);font-size:.8rem;margin-top:8px}.dados dt:first-child{margin-top:0}.dados dd{margin:2px 0 0;font-weight:600}`;
+.dados dt{color:var(--suave);font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;margin-top:8px}.dados dt:first-child{margin-top:0}.dados dd{margin:2px 0 0;font-weight:700}`;
 
 /** Marca "LHG | HUB" em SVG inline (sem imagem nem fonte externa). */
 const MARCA = `<svg class="marca" role="img" aria-label="LHG | HUB" viewBox="0 0 124 24" width="124" height="24"><text x="0" y="19" font-size="20" font-weight="800" letter-spacing="1.5" fill="currentColor">LHG</text><rect x="58" y="3" width="2" height="18" rx="1" fill="currentColor" opacity=".4"/><text x="70" y="19" font-size="20" font-weight="400" letter-spacing="1.5" fill="currentColor">HUB</text></svg>`;

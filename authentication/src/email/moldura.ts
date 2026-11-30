@@ -1,21 +1,26 @@
 import { escaparHtml } from './email.service';
 
 /**
- * Identidade do HUB nos e-mails do login central (passada pelo HUB LHG em
- * 19/11/2026): faixa roxa com o logo BRANCO e o selo "HUB" em HTML (a faixa
- * continua roxa nos clientes que invertem cores no modo escuro), cartão
- * branco, botão sólido. Só a imagem do logo, do domínio da LHG: nada de
- * rastreador nem imagem de terceiros.
+ * Identidade do HUB nos e-mails do login central, nas cores do manual da
+ * marca Hospitalidade Subversiva (V1.0): faixa PRETA (#0D0D0D) com o logo
+ * BRANCO da LHG e o selo "HUB" roxo (#9966CC) com texto preto; cartão
+ * branco; botão roxo com texto PRETO (4,74:1; o branco dá 4,10:1 e não passa
+ * no AA); links pretos sublinhados. Título em Anton quando o leitor tiver a
+ * fonte (senão Impact/Arial Black), texto em Archivo/Arial: e-mail não baixa
+ * fonte de fora (nada de rastreador nem imagem de terceiros). Só a imagem do
+ * logo, do domínio da LHG.
  */
 export const COR = {
-  roxo: '#4A3059',
-  fundo: '#F3EFF6',
+  preto: '#0D0D0D',
+  roxo: '#9966CC',
+  fundo: '#F4F4F4',
   cartao: '#FFFFFF',
-  borda: '#DDD5E3',
-  texto: '#1F1626',
-  suave: '#625A6B',
+  borda: '#C0C0C0',
+  texto: '#0D0D0D',
+  suave: '#4D4D4D',
 } as const;
-const FONTE = 'Manrope, Arial, Helvetica, sans-serif';
+const FONTE = 'Archivo, Arial, Helvetica, sans-serif';
+const TITULO = "Anton, Impact, 'Arial Black', Arial, sans-serif";
 
 /**
  * Logo branco (PNG 156x48, exibido a 117x36), no endereço estável só para
@@ -99,27 +104,27 @@ ${c.detalhes
 <tr><td align="center" style="padding:28px 12px;">
 <!--[if mso]><table role="presentation" width="600" cellspacing="0" cellpadding="0" border="0"><tr><td><![endif]-->
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;">
-<tr><td class="faixa" bgcolor="${COR.roxo}" style="background:${COR.roxo};padding:20px 32px;border-radius:12px 12px 0 0;">
+<tr><td class="faixa" bgcolor="${COR.preto}" style="background:${COR.preto};padding:20px 32px;border-radius:12px 12px 0 0;">
   <table role="presentation" cellspacing="0" cellpadding="0" border="0"><tr>
     <td style="vertical-align:middle;"><img src="${logo}" width="117" height="36" alt="LHG" style="display:block;border:0;outline:none;text-decoration:none;height:36px;width:117px;color:#FFFFFF;font-family:${FONTE};font-size:20px;font-weight:800;"></td>
-    <td style="vertical-align:middle;padding-left:12px;"><span style="display:inline-block;background:#FFFFFF;color:${COR.roxo};font-family:${FONTE};font-weight:800;font-size:11px;letter-spacing:2px;padding:5px 9px;border-radius:7px;line-height:14px;">HUB</span></td>
+    <td style="vertical-align:middle;padding-left:12px;"><span style="display:inline-block;background:${COR.roxo};color:${COR.preto};font-family:${FONTE};font-weight:800;font-size:11px;letter-spacing:2px;padding:5px 9px;border-radius:7px;line-height:14px;">HUB</span></td>
   </tr></table>
 </td></tr>
 <tr><td class="conteudo" bgcolor="${COR.cartao}" style="background:${COR.cartao};padding:36px 32px 32px;border:1px solid ${COR.borda};border-top:0;border-radius:0 0 12px 12px;">
-  <h1 style="margin:0 0 20px;font-family:${FONTE};font-size:24px;line-height:32px;font-weight:800;color:${COR.texto};">${escaparHtml(c.titulo)}</h1>
+  <h1 style="margin:0 0 20px;font-family:${TITULO};font-size:28px;line-height:34px;font-weight:400;text-transform:uppercase;letter-spacing:0.3px;color:${COR.texto};">${escaparHtml(c.titulo)}</h1>
   ${c.paragrafos.map(p).join('\n  ')}
   ${detalhes}
   <table role="presentation" cellspacing="0" cellpadding="0" border="0" class="botao" style="margin:8px 0 28px;">
   <tr><td align="center" bgcolor="${COR.roxo}" style="border-radius:8px;background:${COR.roxo};">
-  <!--[if mso]><v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" href="${url}" style="height:50px;v-text-anchor:middle;width:280px;" arcsize="16%" stroke="f" fillcolor="${COR.roxo}"><w:anchorlock/><center style="color:#FFFFFF;font-family:Arial,sans-serif;font-size:16px;font-weight:bold;">${escaparHtml(c.botao.texto)}</center></v:roundrect><![endif]-->
-  <!--[if !mso]><!--><a href="${url}" target="_blank" style="display:inline-block;padding:15px 32px;font-family:${FONTE};font-size:16px;line-height:20px;font-weight:700;color:#FFFFFF;text-decoration:none;border-radius:8px;background:${COR.roxo};">${escaparHtml(c.botao.texto)}</a><!--<![endif]-->
+  <!--[if mso]><v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" href="${url}" style="height:50px;v-text-anchor:middle;width:280px;" arcsize="16%" stroke="f" fillcolor="${COR.roxo}"><w:anchorlock/><center style="color:${COR.preto};font-family:Arial,sans-serif;font-size:16px;font-weight:bold;">${escaparHtml(c.botao.texto)}</center></v:roundrect><![endif]-->
+  <!--[if !mso]><!--><a href="${url}" target="_blank" style="display:inline-block;padding:15px 32px;font-family:${FONTE};font-size:16px;line-height:20px;font-weight:700;color:${COR.preto};text-decoration:none;border-radius:8px;background:${COR.roxo};">${escaparHtml(c.botao.texto)}</a><!--<![endif]-->
   </td></tr></table>
   <p style="margin:0 0 6px;font-family:${FONTE};font-size:13px;line-height:20px;color:${COR.suave};">Se o botão não funcionar, copie e cole este endereço no navegador:</p>
-  <p style="margin:0;font-family:${FONTE};font-size:13px;line-height:20px;word-break:break-all;"><a href="${url}" target="_blank" style="color:${COR.roxo};text-decoration:underline;">${url}</a></p>
+  <p style="margin:0;font-family:${FONTE};font-size:13px;line-height:20px;word-break:break-all;"><a href="${url}" target="_blank" style="color:${COR.texto};text-decoration:underline;text-decoration-color:${COR.roxo};">${url}</a></p>
 </td></tr>
 <tr><td style="padding:24px 32px 8px;font-family:${FONTE};font-size:12px;line-height:19px;color:${COR.suave};text-align:center;">
   <p style="margin:0 0 10px;">${escaparHtml(c.motivo)}</p>
-  <p style="margin:0 0 10px;">Dúvidas? Fale com o suporte técnico da LHG: <a href="mailto:${SUPORTE_EMAIL}" style="color:${COR.roxo};">${SUPORTE_EMAIL}</a> · <a href="${SUPORTE_URL}" style="color:${COR.roxo};">hub.lhgmoteis.com.br/suporte</a></p>
+  <p style="margin:0 0 10px;">Dúvidas? Fale com o suporte técnico da LHG: <a href="mailto:${SUPORTE_EMAIL}" style="color:${COR.texto};text-decoration:underline;">${SUPORTE_EMAIL}</a> · <a href="${SUPORTE_URL}" style="color:${COR.texto};text-decoration:underline;">hub.lhgmoteis.com.br/suporte</a></p>
   <p style="margin:0;font-weight:600;">HUB LHG · Este é um e-mail automático; não responda.</p>
 </td></tr>
 </table>
