@@ -38,6 +38,13 @@ import {
 } from './oidc-pages';
 import { OidcLogoutService } from './oidc-logout.service';
 import { criarDespachante } from './oidc-despachante';
+import {
+  AVISO_COOKIE,
+  avisoValido,
+  lerRetomada,
+  PassesUsados,
+  RETOMADA_COOKIE,
+} from './oidc-retomada';
 import { lerMaxHoras, OutboxWorker } from './oidc-outbox';
 import { limitadorDoOidc } from './oidc-rate-limit';
 import { filtroDoToken, registrarLogsDoToken } from './oidc-token-auth';
@@ -71,6 +78,8 @@ export const LEMBRAR_INATIVIDADE_MAX = 7 * 24 * 60 * 60;
 export const LEMBRAR_ABSOLUTO = 30 * 24 * 60 * 60;
 /** Intervalo do envio dos avisos de logout (Outbox). */
 const OUTBOX_MS = 30 * 1000;
+/** Quanto o login central lembra o sistema de origem de uma interação (uid → client_id). */
+export const MEMORIA_INTERACAO_MS = 12 * 60 * 60 * 1000;
 /** Intervalo da limpeza dos registros vencidos do OidcPayload. */
 const LIMPEZA_MS = 60 * 60 * 1000;
 
@@ -125,7 +134,7 @@ function configuracao(p: {
   cookiePath: string;
   contas: OidcAccounts;
   policy: unknown;
-  urlDaInteracao: (uid: string) => string;
+  urlDaInteracao: (uid: string, ctx?: unknown, clientId?: unknown) => string;
   /** Chamado quando o provedor cria uma interação (uid → client_id). */
   aoCriarInteracao?: (uid: string, clientId: unknown) => void;
   /** URL do MCP (o único servidor de recursos, RFC 8707), ou null. */
@@ -255,7 +264,7 @@ function configuracao(p: {
         i: { uid: string; params?: { client_id?: unknown } },
       ) => {
         p.aoCriarInteracao?.(i.uid, i.params?.client_id);
-        return p.urlDaInteracao(i.uid);
+        return p.urlDaInteracao(i.uid, _ctx, i.params?.client_id);
       },
     },
   };
@@ -428,9 +437,39 @@ export async function mountOidc(
     return `${u}${u.includes('?') ? '&' : '?'}erro=${encodeURIComponent(erro)}`;
   };
 
+  // Retomada do login com a tela vencida (oidc-retomada.ts): na NOVA interação,
+  // um passe válido do mesmo sistema leva direto à conclusão (/retomar); um
+  // aviso pendente vai para a tela (e é apagado). Senão, a tela normal.
+  const jwtSecret = get('JWT_SECRET')!;
+  const passesUsados = new PassesUsados();
+  const urlDaNovaInteracao = (uid: string, ctx?: any, clientId?: unknown) => {
+    const ler = (n: string): unknown => {
+      try {
+        return ctx?.cookies?.get(n, { signed: false });
+      } catch {
+        return undefined;
+      }
+    };
+    const passe = lerRetomada(ler(RETOMADA_COOKIE), jwtSecret);
+    if (passe && passe.c === clientId)
+      return `${caminho}/interaction/${encodeURIComponent(uid)}/retomar`;
+    const aviso = ler(AVISO_COOKIE);
+    if (avisoValido(aviso)) {
+      try {
+        ctx.cookies.set(AVISO_COOKIE, null, { path: caminho, signed: false });
+      } catch {
+        // sem cookie para apagar: o aviso vence sozinho em 2 min
+      }
+      return urlDaInteracao(uid, aviso);
+    }
+    return urlDaInteracao(uid);
+  };
+
   // Interação vencida/concluída (ex.: 2º envio do form): saída pelo sistema
   // dono do uid. uid → client_id em memória (60 min); destino do BANCO.
-  const memoria = new MemoriaDeInteracoes();
+  // 12 h (não só os 60 min da interação): a tela de login pode ficar aberta horas;
+  // com o sistema de origem conhecido, o "Entrar" vencido é retomado (oidc-retomada.ts).
+  const memoria = new MemoriaDeInteracoes(MEMORIA_INTERACAO_MS);
   const portalBase =
     safeLaunchUrl(get('HUB_BASE_URL')) ??
     safeLaunchUrl(get('INVITE_LINK_BASE_URL')) ??
@@ -468,7 +507,7 @@ export async function mountOidc(
       cookiePath,
       contas,
       policy: politica(oidc.interactionPolicy),
-      urlDaInteracao,
+      urlDaInteracao: urlDaNovaInteracao,
       aoCriarInteracao: (uid, clientId) => memoria.registrar(uid, clientId),
       mcpUrl: urlMcp,
       alvoInvalido: () => new oidc.errors.InvalidTarget(),
@@ -562,12 +601,21 @@ export async function mountOidc(
       googleProvider: app.get(GoogleIdentityProvider, { strict: false }),
       googleLogin: app.get(GoogleLoginService, { strict: false }),
       google,
-      jwtSecret: get('JWT_SECRET')!,
+      jwtSecret,
       caminho,
       paginaMinima,
       urlDaInteracao,
       destinoDaInteracaoPerdida,
       portalDoHub,
+      clienteDaInteracaoPerdida: (uid) => memoria.clienteDe(uid),
+      pessoa: (publicId) =>
+        prisma.user
+          .findUnique({
+            where: { publicId },
+            select: { id: true, status: true },
+          })
+          .catch(() => null),
+      passesUsados,
     }),
   );
   // Rotas para o portal: lista de sistemas (Bearer) e troca de senha.
