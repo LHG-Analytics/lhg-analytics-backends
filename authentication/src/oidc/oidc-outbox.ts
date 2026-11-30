@@ -9,7 +9,8 @@ import { AccessService } from '../access/access.service';
 
 /** Janela padrão de novas tentativas de um aviso (spec: até 24 h). */
 export const OUTBOX_HORAS_PADRAO = 24;
-const TIMEOUT_MS = 5000;
+/** Prazo de cada envio: tolera a partida a frio de um cliente na Vercel. */
+export const TIMEOUT_MS = 10000;
 const LOTE = 20;
 /** Reserva de uma linha enquanto ela é enviada (outro processo não pega). */
 const RESERVA_MIN = 5;
@@ -22,9 +23,16 @@ export function lerMaxHoras(raw: string | undefined): number {
   return Number.isInteger(n) && n >= 1 && n <= 24 ? n : OUTBOX_HORAS_PADRAO;
 }
 
-/** Espera antes da tentativa seguinte: 1, 2, 4, 8... minutos, até 60. */
-export function esperaMin(tentativas: number): number {
-  return Math.min(2 ** Math.max(tentativas - 1, 0), 60);
+/**
+ * Espera antes da tentativa seguinte, em segundos: curta nas primeiras (5 s,
+ * 10 s, 30 s, 1 min — a falha típica é um cliente acordando) e depois 2, 4,
+ * 8... minutos, até 60.
+ */
+const ESPERAS_CURTAS_SEG = [5, 10, 30, 60];
+export function esperaSeg(tentativas: number): number {
+  const t = Math.max(tentativas, 1);
+  if (t <= ESPERAS_CURTAS_SEG.length) return ESPERAS_CURTAS_SEG[t - 1];
+  return Math.min(2 ** (t - ESPERAS_CURTAS_SEG.length) * 60, 3600);
 }
 
 /**
@@ -133,8 +141,9 @@ type Linha = {
  * NA HORA do envio (nunca fica guardado) e vai no CORPO (POST
  * application/x-www-form-urlencoded, logout_token=...), nunca na URL.
  * Só https para host público, com o IP conferido PRESO na conexão (sem DNS
- * rebinding), sem seguir redirect, timeout de 5 s. Falha →
- * nova tentativa com espera crescente; passou da janela → status failed,
+ * rebinding), sem seguir redirect, timeout de 10 s. Falha →
+ * nova tentativa com espera crescente (5 s, 10 s, 30 s, 1 min, depois minutos);
+ * passou da janela → status failed,
  * AuditEvent outbox.failed e uma linha de ALERTA no log. Do erro guarda só o
  * código HTTP ou o tipo (nunca o corpo da resposta).
  */
@@ -144,6 +153,12 @@ export class OutboxWorker {
   private readonly enviar: Enviar;
   private readonly resolver: (host: string) => Promise<string[]>;
   private readonly agora: () => Date;
+  /** Pede uma passada extra daqui a N ms (oidc.mount); sem ela, só o intervalo da fila. */
+  private novaPassada?: (ms: number) => void;
+
+  definirNovaPassada(fn: (ms: number) => void): void {
+    this.novaPassada = fn;
+  }
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -282,16 +297,16 @@ export class OutboxWorker {
       agora.getTime() - new Date(l.createdAt).getTime() >=
       this.maxHoras * 3600 * 1000;
     if (!venceu && erro !== 'sem_uri') {
+      const esperaMs = esperaSeg(tentativas) * 1000;
       await this.prisma.outbox.update({
         where: { id: l.id },
         data: {
           attempts: tentativas,
           lastErrorCode: erro,
-          nextAttemptAt: new Date(
-            agora.getTime() + esperaMin(tentativas) * 60 * 1000,
-          ),
+          nextAttemptAt: new Date(agora.getTime() + esperaMs),
         },
       });
+      this.novaPassada?.(esperaMs);
       return;
     }
 

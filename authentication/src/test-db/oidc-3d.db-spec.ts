@@ -16,7 +16,7 @@ import {
   EVENTO_BACKCHANNEL,
   Enviar,
   OutboxWorker,
-  esperaMin,
+  esperaSeg,
   ipPublico,
   lerMaxHoras,
 } from '../oidc/oidc-outbox';
@@ -629,8 +629,12 @@ describe('1d-D3: logout e back-channel', () => {
     await f.entrar(new Pote(), 'outro', u.email, SENHA);
     await app.get(UsersService).remove(u.id);
     receptor.status.set('outro.exemplo.invalid', 503);
+    const novaPassada = jest.fn();
+    worker.definirNovaPassada(novaPassada);
 
     await worker.rodarUmaVez();
+    // Pede a passada extra na hora da 1ª nova tentativa (5 s), sem esperar o ciclo de 30 s.
+    expect(novaPassada).toHaveBeenCalledWith(5000);
     let [o] = await outbox(u.publicId);
     expect(o).toMatchObject({
       status: 'pending',
@@ -638,10 +642,11 @@ describe('1d-D3: logout e back-channel', () => {
       lastErrorCode: '503',
     });
     const espera1 = o.nextAttemptAt.getTime() - Date.now();
-    expect(espera1).toBeGreaterThan(50 * 1000);
-    expect(espera1).toBeLessThanOrEqual(61 * 1000);
+    // 1ª nova tentativa curta (cliente acordando): 5 s.
+    expect(espera1).toBeGreaterThan(3 * 1000);
+    expect(espera1).toBeLessThanOrEqual(6 * 1000);
 
-    // 2ª tentativa (já vencida): espera dobra.
+    // 2ª tentativa (já vencida): 10 s.
     await db.outbox.update({
       where: { id: o.id },
       data: { nextAttemptAt: new Date(Date.now() - 1000) },
@@ -649,7 +654,9 @@ describe('1d-D3: logout e back-channel', () => {
     await worker.rodarUmaVez();
     [o] = await outbox(u.publicId);
     expect(o.attempts).toBe(2);
-    expect(o.nextAttemptAt.getTime() - Date.now()).toBeGreaterThan(110 * 1000);
+    const espera2 = o.nextAttemptAt.getTime() - Date.now();
+    expect(espera2).toBeGreaterThan(8 * 1000);
+    expect(espera2).toBeLessThanOrEqual(11 * 1000);
 
     // Passou da janela (24 h): failed, auditoria e ALERTA.
     await db.outbox.update({
@@ -692,7 +699,9 @@ describe('1d-D3: logout e back-channel', () => {
     expect(lerMaxHoras('0')).toBe(24);
     expect(lerMaxHoras('25')).toBe(24);
     expect(lerMaxHoras('1.5')).toBe(24);
-    expect([1, 2, 3, 4, 7, 8].map(esperaMin)).toEqual([1, 2, 4, 8, 60, 60]);
+    expect([1, 2, 3, 4, 5, 6, 7, 9, 12].map(esperaSeg)).toEqual([
+      5, 10, 30, 60, 120, 240, 480, 1920, 3600,
+    ]);
 
     const u = await pessoa('uma-hora');
     await f.entrar(new Pote(), 'outro', u.email, SENHA);

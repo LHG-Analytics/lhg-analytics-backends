@@ -316,7 +316,9 @@ export function origensDosFormularios(
 /**
  * Envio dos avisos de logout do Outbox (uma passada por vez): NA HORA, quando
  * um aviso é gravado (Sair, troca de senha, inativação, retirada de flag), e a
- * cada OUTBOX_MS para as novas tentativas das falhas.
+ * cada OUTBOX_MS para as novas tentativas das falhas. As primeiras novas
+ * tentativas (5 s, 10 s) são mais curtas que o intervalo: o worker pede uma
+ * passada extra na hora certa, em vez de esperar o próximo ciclo.
  */
 function agendarOutbox(app: INestApplication, worker: OutboxWorker) {
   const logger = new Logger('OIDC');
@@ -327,6 +329,10 @@ function agendarOutbox(app: INestApplication, worker: OutboxWorker) {
         `ALERTA oidc: worker do Outbox falhou (${(e as Error)?.name ?? 'erro'})`,
       ),
   );
+  worker.definirNovaPassada((ms) => {
+    // Folga de 0,5 s para o nextAttemptAt já ter passado quando a passada rodar.
+    if (ms < OUTBOX_MS) setTimeout(passada, ms + 500).unref();
+  });
   app.get(OidcLogoutService, { strict: false })?.definirEnvioImediato(passada);
   const timer = setInterval(passada, OUTBOX_MS);
   timer.unref();
