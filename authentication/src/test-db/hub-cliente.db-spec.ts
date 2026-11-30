@@ -9,6 +9,7 @@ import * as jwt from 'jsonwebtoken';
 import { JWK, SignJWT, importJWK } from 'jose';
 import * as request from 'supertest';
 import { AccessService } from '../access/access.service';
+import { JwtStrategy } from '../auth/strategies/jwt.strategy';
 import { GoogleController } from '../google/google.controller';
 import {
   COOKIE_FLUXO,
@@ -891,9 +892,14 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
     expect((await refresh(pote)).status).toBe(200);
     const p2 = new Pote(); // depois do refresh acima, o pote tem o refresh novo
     p2.guardar(await refresh(pote));
-    const me = (p: Pote) =>
-      request(srv).get('/api/me').set('Cookie', p.header());
-    expect((await me(p2)).status).toBe(200);
+    // O guard do authentication (JwtStrategy) com o access_token REAL do cookie.
+    const valida = (p: Pote) => {
+      const t = /(?:^|;\s*)access_token=([^;]+)/.exec(p.header())![1];
+      return app
+        .get(JwtStrategy)
+        .validate(jwt.verify(decodeURIComponent(t), JWT_TESTE) as any);
+    };
+    await expect(valida(p2)).resolves.toMatchObject({ id: u.id });
     // O iat do JWT é em segundos e um token do MESMO segundo da revogação vale:
     // espera virar o segundo para o access_token acima ser "anterior".
     await new Promise((ok) => setTimeout(ok, 1100));
@@ -906,11 +912,11 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
     // em vez de valer até expirar.
     const marcado = await db.user.findUniqueOrThrow({ where: { id: u.id } });
     expect(marcado.sessoesRevogadasEm).toBeInstanceOf(Date);
-    expect((await me(p2)).status).toBe(401);
+    await expect(valida(p2)).rejects.toThrow('Sessão encerrada');
     // Um login NOVO depois do Sair vale normalmente.
     const p3 = new Pote();
     await entrarPeloHub(p3, u.email);
-    expect((await me(p3)).status).toBe(200);
+    await expect(valida(p3)).resolves.toMatchObject({ id: u.id });
     expect(r.headers['cache-control']).toBe('no-store');
     expect((await refresh(p2)).status).toBe(401);
     const [ev] = await db.auditEvent.findMany({
