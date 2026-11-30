@@ -9,6 +9,7 @@ import {
   AVISO_COOKIE,
   Aviso,
   lerRetomada,
+  envioDaTelaDeLogin,
   PassesUsados,
   RETOMADA_COOKIE,
   RETOMADA_TTL_S,
@@ -69,6 +70,13 @@ export interface InteracoesDeps {
   ) => Promise<{ id: number; status: UserStatus } | null>;
   /** Passes de retomada já usados (compartilhado com a URL da interação). */
   passesUsados?: PassesUsados;
+  /**
+   * Marca o passe como usado NO BANCO (vale entre instâncias, ex.: na troca do
+   * deploy); false se já foi usado. Sem ela, só a memória do processo.
+   */
+  consumirPasse?: (j: string, ate: number) => Promise<boolean>;
+  /** Origens da tela de login (issuer e a tela do HUB): anti login-CSRF. */
+  origensDaTelaDeLogin?: readonly string[];
 }
 
 /**
@@ -165,6 +173,11 @@ export function interacoes(d: InteracoesDeps): Router {
       res.cookie(AVISO_COOKIE, a, cookieCurto);
       return res.redirect(303, destino);
     };
+    // Anti login-CSRF: envio de outro site (ou sem origem) nem confere a senha.
+    if (!envioDaTelaDeLogin(req.headers, d.origensDaTelaDeLogin ?? [])) {
+      logger.warn('oidc: retomada recusada (envio de outra origem)');
+      return comAviso('expirado');
+    }
     const { email, password } = req.body ?? {};
     if (
       typeof email !== 'string' ||
@@ -249,6 +262,8 @@ export function interacoes(d: InteracoesDeps): Router {
       const t = lerRetomada(req.cookies?.[RETOMADA_COOKIE], d.jwtSecret);
       res.clearCookie(RETOMADA_COOKIE, { path: d.caminho });
       if (!t || t.c !== i.params?.client_id || !usados.usar(t.j, t.e))
+        return voltar(res, i.uid, 'expirado');
+      if (d.consumirPasse && !(await d.consumirPasse(t.j, t.e)))
         return voltar(res, i.uid, 'expirado');
       const p = d.pessoa ? await d.pessoa(t.s) : null;
       if (!p || p.status !== UserStatus.ACTIVE)

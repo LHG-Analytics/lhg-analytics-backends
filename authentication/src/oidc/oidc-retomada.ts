@@ -90,6 +90,33 @@ export function lerRetomada(
   }
 }
 
+/**
+ * Anti login-CSRF: a retomada só confere a senha de um envio feito PELA tela de
+ * login (mesma origem). Um POST de outro site chega sem o cookie da interação
+ * (SameSite=Lax) e cairia na retomada com as credenciais de quem montou a
+ * página. Aceita: Sec-Fetch-Site=same-origin; ou, sem ele, Origin (ou a origem
+ * do Referer) numa das origens da tela de login. Sem nenhum dos dois: recusa.
+ */
+export function envioDaTelaDeLogin(
+  h: Record<string, string | string[] | undefined>,
+  origensPermitidas: readonly string[],
+): boolean {
+  const um = (v: string | string[] | undefined) =>
+    Array.isArray(v) ? v[0] : v;
+  const sfs = um(h['sec-fetch-site'])?.toLowerCase();
+  if (sfs === 'same-origin') return true;
+  if (sfs && sfs !== 'same-site') return false; // cross-site, none
+  let origem = um(h.origin);
+  if (!origem || origem === 'null') {
+    try {
+      origem = new URL(um(h.referer) ?? '').origin;
+    } catch {
+      return false;
+    }
+  }
+  return origensPermitidas.includes(origem);
+}
+
 /** Passes já usados (o authentication roda em 1 processo; o passe vive 2 min). */
 export class PassesUsados {
   private readonly m = new Map<string, number>();

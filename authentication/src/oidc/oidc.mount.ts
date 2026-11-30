@@ -616,6 +616,24 @@ export async function mountOidc(
           })
           .catch(() => null),
       passesUsados,
+      // Uso único também entre instâncias (troca do deploy): o jti no banco,
+      // com validade (a limpeza periódica apaga os vencidos).
+      consumirPasse: (j, ate) =>
+        prisma.oidcPayload
+          .create({
+            data: {
+              id: j,
+              type: 'RetomadaUsada',
+              payload: {},
+              expiresAt: new Date(ate),
+            },
+          })
+          .then(() => true)
+          .catch(() => false),
+      origensDaTelaDeLogin: [
+        issuer.origin,
+        ...(paginaHub ? [new URL(paginaHub).origin] : []),
+      ],
     }),
   );
   // Rotas para o portal: lista de sistemas (Bearer) e troca de senha.
