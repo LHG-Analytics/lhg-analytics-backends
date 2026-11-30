@@ -1,5 +1,11 @@
 import { HttpException, Logger, ValidationPipe } from '@nestjs/common';
-import { Prisma, PrismaClient, UserStatus } from '@prisma/client';
+import {
+  Prisma,
+  PrismaClient,
+  UserRole,
+  UserStatus,
+  UserUnit,
+} from '@prisma/client';
 import * as crypto from 'crypto';
 import { NextFunction, Request, Response, Router, json } from 'express';
 import { isIP } from 'net';
@@ -14,6 +20,7 @@ import {
 } from '../invitations/invitations.service';
 import {
   Actor,
+  PerfilDoAnalytics,
   UsersService,
   travaDeAdmins,
   travaHubAdmins,
@@ -223,6 +230,40 @@ const listaDeChaves = (v: unknown, campo: string): string[] => {
 };
 
 /** Corpo JSON só com os campos conhecidos (campo a mais = 400). */
+/**
+ * Perfil e unidade do Analytics no corpo: os dois juntos (ou nenhum), só
+ * valores do cadastro. Null = não mexe no perfil.
+ */
+export function lerPerfilDoAnalytics(
+  perfil: unknown,
+  unidade: unknown,
+): PerfilDoAnalytics | null {
+  if (perfil === undefined && unidade === undefined) return null;
+  if (
+    typeof perfil !== 'string' ||
+    typeof unidade !== 'string' ||
+    !perfil ||
+    !unidade
+  ) {
+    throw new ErroAdmin(
+      400,
+      'INVALID_PROFILE',
+      'Escolha o perfil e a unidade juntos',
+    );
+  }
+  if (
+    !(Object.values(UserRole) as string[]).includes(perfil) ||
+    !(Object.values(UserUnit) as string[]).includes(unidade)
+  ) {
+    throw new ErroAdmin(
+      400,
+      'INVALID_PROFILE',
+      'Perfil ou unidade inválidos: escolha uma das opções da lista',
+    );
+  }
+  return { role: perfil as UserRole, unit: unidade as UserUnit };
+}
+
 function corpoCom(body: unknown, campos: string[]): Record<string, any> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ErroAdmin(400, 'INVALID_BODY', 'Corpo JSON inválido');
@@ -594,10 +635,23 @@ export function rotasDeAdmin(d: AdminDeps): Router {
     rota(async (req, res, c) => {
       await exigirLoginRecente(c);
       const u = await pessoaPorPublicId(req.params.id);
-      const b = corpoCom(req.body, ['conceder', 'revogar']);
+      const b = corpoCom(req.body, [
+        'conceder',
+        'revogar',
+        'perfil',
+        'unidade',
+      ]);
       const conceder = listaDeChaves(b.conceder, 'conceder');
       const revogar = listaDeChaves(b.revogar, 'revogar');
-      if (!conceder.length && !revogar.length) {
+      const perfil = lerPerfilDoAnalytics(b.perfil, b.unidade);
+      if (perfil?.role === 'ADMIN' && perfil.unit === 'LHG' && !c.hubAdmin) {
+        throw new ErroAdmin(
+          403,
+          'HUB_ADMIN_REQUIRED',
+          'Só quem é admin do HUB pode dar o perfil de administrador da LHG',
+        );
+      }
+      if (!conceder.length && !revogar.length && !perfil) {
         throw new ErroAdmin(
           400,
           'INVALID_BODY',
@@ -634,9 +688,10 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         { conceder, revogar },
         ator(c, req),
         mexeEmPermissao ? travaHubAdmins(c.id, null) : undefined,
-        { permissoes: true },
+        { permissoes: true, ...(perfil && { perfil }) },
       );
       res.json({
+        ...(perfil && { perfil: perfil.role, unidade: perfil.unit }),
         sistemas: r2.systems,
         concedidos: r2.granted,
         revogados: r2.revoked,
