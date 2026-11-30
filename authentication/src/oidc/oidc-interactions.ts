@@ -4,6 +4,16 @@ import { NextFunction, Request, Response, Router, urlencoded } from 'express';
 import { AccessService, requestContext } from '../access/access.service';
 import { AuthService } from '../auth/auth.service';
 import { PASSWORD_MAX_BYTES } from '../common/password';
+import {
+  assinarRetomada,
+  AVISO_COOKIE,
+  Aviso,
+  lerRetomada,
+  envioDaTelaDeLogin,
+  PassesUsados,
+  RETOMADA_COOKIE,
+  RETOMADA_TTL_S,
+} from './oidc-retomada';
 import { GoogleSettings } from '../google/google.config';
 import { GoogleIdentityProvider } from '../google/google-identity.provider';
 import {
@@ -52,6 +62,21 @@ export interface InteracoesDeps {
   destinoDaInteracaoPerdida?: (uid: string | null) => Promise<string | null>;
   /** Portal do HUB para o botão "Ir para o HUB LHG" (b2), ou null. */
   portalDoHub?: string | null;
+  /** client_id da interação vencida (memória de 60 min), ou null. */
+  clienteDaInteracaoPerdida?: (uid: string | null) => string | null;
+  /** id e status da pessoa pelo sub (para concluir a retomada). */
+  pessoa?: (
+    publicId: string,
+  ) => Promise<{ id: number; status: UserStatus } | null>;
+  /** Passes de retomada já usados (compartilhado com a URL da interação). */
+  passesUsados?: PassesUsados;
+  /**
+   * Marca o passe como usado NO BANCO (vale entre instâncias, ex.: na troca do
+   * deploy); false se já foi usado. Sem ela, só a memória do processo.
+   */
+  consumirPasse?: (j: string, ate: number) => Promise<boolean>;
+  /** Origens da tela de login (issuer e a tela do HUB): anti login-CSRF. */
+  origensDaTelaDeLogin?: readonly string[];
 }
 
 /**
@@ -123,6 +148,79 @@ export function interacoes(d: InteracoesDeps): Router {
   const voltar = (res: Response, uid: string, erro?: string) =>
     res.redirect(303, d.urlDaInteracao(uid, erro));
 
+  // Retomada do login com a tela aberta além do prazo (oidc-retomada.ts).
+  const usados = d.passesUsados ?? new PassesUsados();
+  const cookieCurto = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax' as const,
+    path: d.caminho,
+    maxAge: RETOMADA_TTL_S * 1000,
+  };
+
+  /**
+   * "Entrar" numa interação vencida: confere as credenciais (mesmas regras) e,
+   * se valerem, grava o passe e recomeça o login pelo sistema de origem, que
+   * conclui sozinho. Senão, recomeça com o aviso na tela. Nunca em silêncio.
+   */
+  async function retomarLogin(req: Request, res: Response, uid: string) {
+    const clientId = d.clienteDaInteracaoPerdida?.(uid) ?? null;
+    const destino = d.destinoDaInteracaoPerdida
+      ? await d.destinoDaInteracaoPerdida(uid)
+      : null;
+    if (!clientId || !destino) return invalida(res, uid);
+    const comAviso = (a: Aviso) => {
+      res.cookie(AVISO_COOKIE, a, cookieCurto);
+      return res.redirect(303, destino);
+    };
+    // Anti login-CSRF: envio de outro site (ou sem origem) nem confere a senha.
+    if (!envioDaTelaDeLogin(req.headers, d.origensDaTelaDeLogin ?? [])) {
+      logger.warn('oidc: retomada recusada (envio de outra origem)');
+      return comAviso('expirado');
+    }
+    const { email, password } = req.body ?? {};
+    if (
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      !email ||
+      !password ||
+      Buffer.byteLength(password, 'utf8') > PASSWORD_MAX_BYTES
+    ) {
+      return comAviso('expirado');
+    }
+    const ctx = requestContext(req);
+    let user;
+    try {
+      user = await d.auth.checkPassword(email, password, ctx);
+    } catch (e) {
+      if (e instanceof UnauthorizedException) return comAviso('credenciais');
+      throw e;
+    }
+    if (user.status !== UserStatus.ACTIVE) {
+      await d.access.audit({
+        action: 'oidc.denied.inactive',
+        targetUserId: user.id,
+        metadata: { clientId, etapa: 'retomada' },
+        ctx,
+      });
+      return comAviso('inativo');
+    }
+    res.cookie(
+      RETOMADA_COOKIE,
+      assinarRetomada(
+        {
+          s: user.publicId,
+          a: 'pwd',
+          l: marcouManterConectado(req.body),
+          c: clientId,
+        },
+        d.jwtSecret,
+      ),
+      cookieCurto,
+    );
+    return res.redirect(303, destino);
+  }
+
   const auditarLogin = (userId: number, metodo: string, i: any, req: Request) =>
     d.access.audit({
       action: 'oidc.login',
@@ -151,12 +249,41 @@ export function interacoes(d: InteracoesDeps): Router {
     }),
   );
 
+  /**
+   * Conclusão da retomada: a nova interação (do MESMO sistema) com um passe
+   * válido e ainda não usado conclui o login sem pedir a senha de novo. Passe
+   * ausente/vencido/usado ou conta inativa → a tela normal, com o aviso.
+   */
+  r.get(
+    '/interaction/:uid/retomar',
+    seguro(async (req, res) => {
+      const i = await interacao(req, res, req.params.uid);
+      if (!i) return invalida(res, req.params.uid);
+      const t = lerRetomada(req.cookies?.[RETOMADA_COOKIE], d.jwtSecret);
+      res.clearCookie(RETOMADA_COOKIE, { path: d.caminho });
+      if (!t || t.c !== i.params?.client_id || !usados.usar(t.j, t.e))
+        return voltar(res, i.uid, 'expirado');
+      if (d.consumirPasse && !(await d.consumirPasse(t.j, t.e)))
+        return voltar(res, i.uid, 'expirado');
+      const p = d.pessoa ? await d.pessoa(t.s) : null;
+      if (!p || p.status !== UserStatus.ACTIVE)
+        return voltar(res, i.uid, 'expirado');
+      await auditarLogin(p.id, t.a === 'pwd' ? 'password' : 'google', i, req);
+      return d.provider.interactionFinished(
+        req,
+        res,
+        { login: { accountId: t.s, amr: [t.a], remember: t.l } },
+        { mergeWithLastSubmission: false },
+      );
+    }),
+  );
+
   r.post(
     '/interaction/:uid/login',
     corpo,
     seguro(async (req, res) => {
       const i = await interacao(req, res, req.params.uid);
-      if (!i) return invalida(res, req.params.uid);
+      if (!i) return retomarLogin(req, res, req.params.uid);
       const { email, password } = req.body ?? {};
       const lembrar = marcouManterConectado(req.body);
       if (
@@ -220,7 +347,15 @@ export function interacoes(d: InteracoesDeps): Router {
     corpo,
     seguro(async (req, res) => {
       const i = await interacao(req, res, req.params.uid);
-      if (!i) return invalida(res, req.params.uid);
+      if (!i) {
+        // Tela vencida: recomeça pelo sistema com o aviso (o Google é refeito no clique).
+        const destino = d.destinoDaInteracaoPerdida
+          ? await d.destinoDaInteracaoPerdida(req.params.uid)
+          : null;
+        if (!destino) return invalida(res, req.params.uid);
+        res.cookie(AVISO_COOKIE, 'expirado', cookieCurto);
+        return res.redirect(303, destino);
+      }
       if (!d.google) return voltar(res, i.uid, 'google_off');
       const st = {
         state: randomToken(),
