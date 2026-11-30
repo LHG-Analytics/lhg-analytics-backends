@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, UserStatus } from '@prisma/client';
+import { Prisma, UserRole, UserStatus, UserUnit } from '@prisma/client';
 import { OidcLogoutService } from '../oidc/oidc-logout.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { cpfInUse, isCpfConflict } from '../common/cpf';
@@ -38,6 +38,12 @@ export interface Actor {
 export type ChecagemNaTransacao = (
   tx: Prisma.TransactionClient,
 ) => Promise<void>;
+
+/** Perfil e unidade do Analytics (os dois juntos). */
+export interface PerfilDoAnalytics {
+  role: UserRole;
+  unit: UserUnit;
+}
 
 /** Recusa de administração com código estável (painel do HUB e API legada). */
 export function recusaDeAdmin(
@@ -481,7 +487,7 @@ export class UsersService {
     mudanca: { conceder: string[]; revogar: string[] },
     actor: Actor = {},
     antes?: ChecagemNaTransacao,
-    opcoes: { permissoes?: boolean } = {},
+    opcoes: { permissoes?: boolean; perfil?: PerfilDoAnalytics } = {},
   ) {
     const novos = await this.access.resolveSystems(
       mudanca.conceder,
@@ -500,7 +506,58 @@ export class UsersService {
       ],
       actor,
       antes,
+      opcoes.perfil,
     );
+  }
+
+  /**
+   * Perfil e unidade do Analytics, gravados na MESMA transação da mudança de
+   * sistemas (painel do HUB: ligar o Analytics de quem ainda não tem perfil,
+   * ou corrigir). Lê a pessoa com a linha já travada. Ninguém muda o próprio
+   * perfil; tirar o ADMIN/LHG de alguém nunca deixa zero admins. Auditado.
+   */
+  private async trocarPerfil(
+    tx: Prisma.TransactionClient,
+    id: number,
+    perfil: PerfilDoAnalytics,
+    actor: Actor,
+  ): Promise<{ role: UserRole | null; unit: UserUnit | null }> {
+    const atual = await tx.user.findUniqueOrThrow({
+      where: { id },
+      select: { role: true, unit: true, status: true },
+    });
+    if (atual.role === perfil.role && atual.unit === perfil.unit) {
+      return { role: atual.role, unit: atual.unit };
+    }
+    if (actor.id === id) {
+      throw recusaDeAdmin(
+        409,
+        'SELF_ROLE_CHANGE',
+        'Você não pode mudar o seu próprio perfil ou unidade',
+      );
+    }
+    const continuaAdmin = perfil.role === 'ADMIN' && perfil.unit === 'LHG';
+    if (ehAdminLhg(atual) && !continuaAdmin) {
+      await travaDeAdmins(actor.id, id)(tx);
+    }
+    await tx.user.update({
+      where: { id },
+      data: { role: perfil.role, unit: perfil.unit },
+    });
+    await this.access.audit(
+      {
+        action: 'user.profile_changed',
+        actorUserId: actor.id,
+        targetUserId: id,
+        metadata: {
+          antes: { perfil: atual.role, unidade: atual.unit },
+          depois: { perfil: perfil.role, unidade: perfil.unit },
+        },
+        ctx: actor.ctx,
+      },
+      tx,
+    );
+    return { role: perfil.role, unit: perfil.unit };
   }
 
   private async aplicarSistemas(
@@ -508,6 +565,7 @@ export class UsersService {
     calcular: (atuais: string[]) => string[],
     actor: Actor,
     antes?: ChecagemNaTransacao,
+    perfil?: PerfilDoAnalytics,
   ) {
     const user = await this.findById(id);
 
@@ -519,7 +577,13 @@ export class UsersService {
           where: { userId: id, revokedAt: null },
         });
         const desejados = calcular(ativos.map((a) => a.systemKey));
-        if (desejados.includes(ANALYTICS) && (!user.role || !user.unit)) {
+        const perfilFinal = perfil
+          ? await this.trocarPerfil(tx, id, perfil, actor)
+          : { role: user.role, unit: user.unit };
+        if (
+          desejados.includes(ANALYTICS) &&
+          (!perfilFinal.role || !perfilFinal.unit)
+        ) {
           throw profileRequired();
         }
         const atuais = new Set(ativos.map((a) => a.systemKey));

@@ -277,13 +277,11 @@ describe("regra 'flag': o painel é de quem tem a permissão 'hub-admin'", () =>
     expect(r.status).toBe(400);
     expect(r.body.code).toBe('PERMISSION_NOT_IN_INVITE');
     await expect(
-      e.app
-        .get(InvitationsService)
-        .create({
-          email: `conv2-${e.n}@example.invalid`,
-          systems: [HUB_ADMIN],
-          validity: '7',
-        } as any),
+      e.app.get(InvitationsService).create({
+        email: `conv2-${e.n}@example.invalid`,
+        systems: [HUB_ADMIN],
+        validity: '7',
+      } as any),
     ).rejects.toMatchObject({
       response: expect.objectContaining({ code: 'PERMISSION_NOT_IN_INVITE' }),
     });
@@ -374,5 +372,154 @@ describe("regra 'perfil' (padrão): o painel segue do ADMIN/LHG, mas a permissã
       })
       .expect(200);
     expect(await e.donos()).toBe(2);
+  });
+});
+
+describe('ligar o Analytics pelo painel: perfil e unidade na mesma mudança', () => {
+  const e = ambiente('perfil');
+  beforeAll(() => e.subir());
+  afterAll(() => e.descer());
+  beforeEach(() => e.zerar());
+
+  /** Pessoa SEM perfil nem unidade, só com o CMS (o caso do bug). */
+  const semPerfil = () =>
+    e.db.user.create({
+      data: {
+        email: `sem-perfil-${++e.n}@example.invalid`,
+        name: `Sem Perfil ${e.n}`,
+        password: bcrypt.hashSync(SENHA, 4),
+        role: null,
+        unit: null,
+        systemAccesses: { create: [{ systemKey: 'cms' }] },
+      },
+    });
+  const adminDoHub = () =>
+    e.pessoa({ role: 'ADMIN', unit: 'LHG', systems: ['analytics', HUB_ADMIN] });
+  const flags = async (userId: number) =>
+    (
+      await e.db.systemAccess.findMany({
+        where: { userId, revokedAt: null },
+        select: { systemKey: true },
+      })
+    )
+      .map((a) => a.systemKey)
+      .sort();
+
+  it('sem perfil: ligar o Analytics sozinho → 400 ROLE_UNIT_REQUIRED em português, e NADA muda', async () => {
+    const t = await e.token((await adminDoHub()).email);
+    const b = await semPerfil();
+    const r = await e.chamar('put', `/pessoas/${b.publicId}/sistemas`, t, {
+      conceder: ['analytics'],
+    });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('ROLE_UNIT_REQUIRED');
+    expect(r.body.message).toBe(
+      'Escolha o perfil e a unidade da pessoa para liberar o Analytics',
+    );
+    expect(await flags(b.id)).toEqual(['cms']);
+  });
+
+  it('com perfil e unidade: grava os dois, liga o Analytics e audita a troca de perfil', async () => {
+    const a = await adminDoHub();
+    const t = await e.token(a.email);
+    const b = await semPerfil();
+    const r = await e
+      .chamar('put', `/pessoas/${b.publicId}/sistemas`, t, {
+        conceder: ['analytics'],
+        perfil: 'GERENTE_GERAL',
+        unidade: 'LUSH_LAPA',
+      })
+      .expect(200);
+    expect(r.body).toMatchObject({
+      perfil: 'GERENTE_GERAL',
+      unidade: 'LUSH_LAPA',
+      concedidos: ['analytics'],
+    });
+    expect(
+      await e.db.user.findUnique({
+        where: { id: b.id },
+        select: { role: true, unit: true },
+      }),
+    ).toEqual({ role: 'GERENTE_GERAL', unit: 'LUSH_LAPA' });
+    expect(await flags(b.id)).toEqual(['analytics', 'cms']);
+    const ev = await e.db.auditEvent.findFirst({
+      where: { action: 'user.profile_changed', targetUserId: b.id },
+    });
+    expect(ev).toMatchObject({ actorUserId: a.id });
+    expect(ev?.metadata).toEqual({
+      antes: { perfil: null, unidade: null },
+      depois: { perfil: 'GERENTE_GERAL', unidade: 'LUSH_LAPA' },
+    });
+  });
+
+  it('perfil sem unidade, ou valor fora da lista → 400 INVALID_PROFILE, e NADA muda', async () => {
+    const t = await e.token((await adminDoHub()).email);
+    const b = await semPerfil();
+    for (const corpo of [
+      { conceder: ['analytics'], perfil: 'GERENTE_GERAL' },
+      { conceder: ['analytics'], unidade: 'TOUT' },
+      { conceder: ['analytics'], perfil: 'DONO', unidade: 'TOUT' },
+      { conceder: ['analytics'], perfil: 'GERENTE_GERAL', unidade: 'MARTE' },
+      { conceder: ['analytics'], perfil: '', unidade: '' },
+    ]) {
+      const r = await e.chamar(
+        'put',
+        `/pessoas/${b.publicId}/sistemas`,
+        t,
+        corpo,
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.code).toBe('INVALID_PROFILE');
+    }
+    expect(await flags(b.id)).toEqual(['cms']);
+    expect(
+      (await e.db.user.findUnique({ where: { id: b.id } }))?.role,
+    ).toBeNull();
+  });
+
+  it('dar ADMIN/LHG exige ser admin do HUB: sem a flag → 403 e NADA muda; com a flag → 200', async () => {
+    const semFlag = await e.pessoa({ role: 'ADMIN', unit: 'LHG' });
+    const b = await semPerfil();
+    const r = await e.chamar(
+      'put',
+      `/pessoas/${b.publicId}/sistemas`,
+      await e.token(semFlag.email),
+      { conceder: ['analytics'], perfil: 'ADMIN', unidade: 'LHG' },
+    );
+    expect(r.status).toBe(403);
+    expect(r.body.code).toBe('HUB_ADMIN_REQUIRED');
+    expect(await flags(b.id)).toEqual(['cms']);
+    await e
+      .chamar(
+        'put',
+        `/pessoas/${b.publicId}/sistemas`,
+        await e.token((await adminDoHub()).email),
+        { conceder: ['analytics'], perfil: 'ADMIN', unidade: 'LHG' },
+      )
+      .expect(200);
+  });
+
+  it('ninguém muda o próprio perfil (SELF_ROLE_CHANGE); o mesmo perfil de antes passa sem auditar', async () => {
+    const a = await adminDoHub();
+    const t = await e.token(a.email);
+    const r = await e.chamar('put', `/pessoas/${a.publicId}/sistemas`, t, {
+      perfil: 'GERENTE_GERAL',
+      unidade: 'TOUT',
+    });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('SELF_ROLE_CHANGE');
+    const b = await e.pessoa({ systems: ['cms'] });
+    await e
+      .chamar('put', `/pessoas/${b.publicId}/sistemas`, t, {
+        conceder: ['analytics'],
+        perfil: 'GERENTE_GERAL',
+        unidade: 'TOUT',
+      })
+      .expect(200);
+    expect(
+      await e.db.auditEvent.count({
+        where: { action: 'user.profile_changed', targetUserId: b.id },
+      }),
+    ).toBe(0);
   });
 });
