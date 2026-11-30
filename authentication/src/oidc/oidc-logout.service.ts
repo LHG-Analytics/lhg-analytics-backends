@@ -29,7 +29,15 @@ type Aviso = { clientId: string; sub: string; sid: string | null };
 export class OidcLogoutService {
   private readonly logger = new Logger('OIDC');
 
+  /** Envio imediato dos avisos (oidc.mount); sem ele, só o intervalo do Outbox. */
+  private envioImediato?: () => void;
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Liga o envio NA HORA dos avisos gravados (a fila de 30 s fica para as novas tentativas). */
+  definirEnvioImediato(envio: () => void): void {
+    this.envioImediato = envio;
+  }
 
   private get db() {
     return this.prisma.prismaOnline;
@@ -70,6 +78,11 @@ export class OidcLogoutService {
     await this.db.outbox.createMany({
       data: linhas.map((a) => ({ ...a, event: evento })),
     });
+    try {
+      this.envioImediato?.();
+    } catch {
+      // O aviso já está gravado: o intervalo do Outbox envia de qualquer jeito.
+    }
     return linhas.length;
   }
 
