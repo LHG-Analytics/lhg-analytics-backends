@@ -59,11 +59,35 @@ JOIN locacaoapartamento r ON r.id_apartamentostate = cad.cadeia[1]
 LEFT JOIN pag ON pag.id = fin.id
 ORDER BY fin.fim, fin.id`;
 
-/** A unidade tem col_locacaoapartamento_cliente.ordem (a Altana não tem) e lê periodo_cobrado? */
+/**
+ * A unidade tem col_locacaoapartamento_cliente.ordem (a Altana não tem), lê
+ * periodo_cobrado e lê as 3 tabelas de pacote da reserva? (to_regclass: tabela
+ * ausente vira false, sem erro.)
+ */
 export const SQL_CAPACIDADES = `
 SELECT EXISTS (SELECT 1 FROM information_schema.columns
                WHERE table_name = 'col_locacaoapartamento_cliente' AND column_name = 'ordem') AS tem_ordem,
-       has_table_privilege('periodo_cobrado', 'SELECT') AS pode_tabela`;
+       has_table_privilege('periodo_cobrado', 'SELECT') AS pode_tabela,
+       coalesce(has_table_privilege(to_regclass('pacotesprodutosutilizados_reserva'), 'SELECT')
+            AND has_table_privilege(to_regclass('pacotedeprodutos_utilizado'), 'SELECT')
+            AND has_table_privilege(to_regclass('pacotedeprodutos'), 'SELECT'), false) AS pode_pacotes`;
+
+/**
+ * Pacotes ligados às reservas $1 (1 linha por pacote usado, inclusive os
+ * excluídos: o CRM filtra por excluido_em). Sem dado pessoal. O valor VENDIDO
+ * não está aqui: vem dos itens da estadia (saidaestoqueitem.id_pacoteprodutoutilizado).
+ */
+export const SQL_PACOTES_RESERVA = `
+SELECT u.id::text AS id_pacote_uso, pr.reserva_id::text AS id_reserva,
+       u.id_origem::text AS pacote_id, p.nome AS pacote,
+       to_char(u.data, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS usado,
+       to_char(u.dataexclusao, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS excluido,
+       p.valor::numeric(15,2)::text AS valor_catalogo
+FROM pacotesprodutosutilizados_reserva pr
+JOIN pacotedeprodutos_utilizado u ON u.id = pr.pacotes_produto_utilizado_id
+LEFT JOIN pacotedeprodutos p ON p.id_produto = u.id_origem
+WHERE pr.reserva_id = ANY($1::int[])
+ORDER BY u.id`;
 
 /**
  * Pessoas ligadas a qualquer locação da cadeia ($1 = ids). O documento e os

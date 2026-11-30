@@ -23,6 +23,7 @@ import { Contagens, DestinoCrm, DestinoPg, ExecucaoEtl } from './crm-etl.destino
 import {
   SQL_CAPACIDADES,
   SQL_ITENS,
+  SQL_PACOTES_RESERVA,
   SQL_RESERVAS,
   SQL_TABELA_PRECO,
   sqlEstadias,
@@ -31,6 +32,7 @@ import {
 import {
   LinhaEstadia,
   LinhaItem,
+  LinhaPacoteReserva,
   LinhaPessoa,
   LinhaReserva,
   transformar,
@@ -60,7 +62,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private rodando = false;
   /** Unidade → dia (São Paulo) do último incremental ok. */
   private incrementalFeito = new Map<string, string>();
-  private capacidades = new Map<string, { tem_ordem: boolean; pode_tabela: boolean }>();
+  private capacidades = new Map<string, { tem_ordem: boolean; pode_tabela: boolean; pode_pacotes: boolean }>();
   private dicionarios = new Map<string, { em: number; dic: ReadonlyMap<string, Genero> }>();
 
   /** Relógio (ms); trocado nos testes. */
@@ -164,6 +166,14 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           ])
         : [[], [], []];
       const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [ids, desde, ate]);
+      // Pacotes das reservas do bloco; sem permissão nas tabelas, não lê (e nada é substituído).
+      const pacotesReserva = !cap.pode_pacotes
+        ? undefined
+        : reservas.length
+          ? await this.pools.queryWithParams<LinhaPacoteReserva>(slug, SQL_PACOTES_RESERVA, [
+              reservas.map((r) => Number(r.id_reserva)),
+            ])
+          : [];
       const lote = transformar({
         tenant,
         chave: this.config.chave!,
@@ -173,6 +183,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         reservas,
         tabelas: new Map(tabelas.filter((x) => x.tabela).map((x) => [x.loc, x.tabela!])),
         generos: pessoas.length ? await this.dicionarioDe(slug) : undefined,
+        pacotesReserva,
       });
       const contagens = await this.destino!.gravar(exec, lote);
       this.logger.log(
@@ -210,8 +221,11 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private async capacidadesDe(slug: string) {
     let c = this.capacidades.get(slug);
     if (!c) {
-      const [r] = await this.pools.query<{ tem_ordem: boolean; pode_tabela: boolean }>(slug, SQL_CAPACIDADES);
-      c = { tem_ordem: !!r?.tem_ordem, pode_tabela: !!r?.pode_tabela };
+      const [r] = await this.pools.query<{ tem_ordem: boolean; pode_tabela: boolean; pode_pacotes: boolean }>(
+        slug,
+        SQL_CAPACIDADES,
+      );
+      c = { tem_ordem: !!r?.tem_ordem, pode_tabela: !!r?.pode_tabela, pode_pacotes: !!r?.pode_pacotes };
       this.capacidades.set(slug, c);
     }
     return c;
