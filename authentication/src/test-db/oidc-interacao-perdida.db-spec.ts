@@ -258,6 +258,19 @@ describe('Login central: interação perdida com saída (b1/b2) e Entrar travado
     ([] as string[])
       .concat(r.headers['set-cookie'] ?? [])
       .find((c) => c.startsWith(`${nome}=`) && !c.startsWith(`${nome}=;`));
+  /** Envio pela PRÓPRIA tela de login (o navegador manda Sec-Fetch-Site=same-origin). */
+  const enviarDaTela = (
+    pote: Pote,
+    uid: string,
+    email: string,
+    senha = SENHA,
+  ) =>
+    request(srv)
+      .post(`/oidc/interaction/${uid}/login`)
+      .set('Cookie', pote.header())
+      .set('Sec-Fetch-Site', 'same-origin')
+      .type('form')
+      .send({ email, password: senha });
   const seguir = (pote: Pote, location: string) =>
     request(srv)
       .get(local(ISSUER, new URL(location, ISSUER).toString()))
@@ -268,7 +281,7 @@ describe('Login central: interação perdida com saída (b1/b2) e Entrar travado
     const pote = new Pote();
     const uid = await abrir(pote, 'cms');
     await vencer(uid);
-    const r = pote.guardar(await enviar(pote, uid, u.email));
+    const r = pote.guardar(await enviarDaTela(pote, uid, u.email));
     expect(r.status).toBe(303);
     expect(r.headers.location).toBe(LAUNCH_CMS); // o sistema recomeça o login
     expect(cookieDe(r, 'hub_retomada')).toMatch(/HttpOnly/i);
@@ -292,7 +305,7 @@ describe('Login central: interação perdida com saída (b1/b2) e Entrar travado
     const pote = new Pote();
     const uid = await abrir(pote, 'cms');
     await vencer(uid);
-    const r = await enviar(pote, uid, u.email);
+    const r = await enviarDaTela(pote, uid, u.email);
     const passe = cookieDe(r, 'hub_retomada')!.split(';')[0];
     const comPasse = () => {
       const p = new Pote();
@@ -325,11 +338,7 @@ describe('Login central: interação perdida com saída (b1/b2) e Entrar travado
     const uid = await abrir(pote, 'cms');
     await vencer(uid);
     const r = pote.guardar(
-      await request(srv)
-        .post(`/oidc/interaction/${uid}/login`)
-        .set('Cookie', pote.header())
-        .type('form')
-        .send({ email: u.email, password: 'senha-errada-0000' }),
+      await enviarDaTela(pote, uid, u.email, 'senha-errada-0000'),
     );
     expect(r.status).toBe(303);
     expect(r.headers.location).toBe(LAUNCH_CMS);
@@ -358,5 +367,74 @@ describe('Login central: interação perdida com saída (b1/b2) e Entrar travado
     expect(r.headers.location).toBe(LAUNCH_CMS);
     const a = await f.autorizar(pote, 'cms');
     expect(a.headers.location).toMatch(/\?erro=expirado$/);
+  });
+
+  // ── Anti login-CSRF (revisão de segurança do #114) ─────────────────────
+  it('ATAQUE: POST de OUTRO SITE com a senha do atacante → recusado, sem passe e sem login', async () => {
+    const atacante = await pessoa();
+    const vitima = new Pote(); // navegador da vítima, sem cookie da interação
+    const uid = await abrir(new Pote(), 'cms'); // uid aberto pelo atacante
+    const antes = await db.auditEvent.count({
+      where: { targetUserId: atacante.id },
+    });
+    const r = vitima.guardar(
+      await request(srv)
+        .post(`/oidc/interaction/${uid}/login`)
+        .set('Sec-Fetch-Site', 'cross-site')
+        .set('Origin', 'https://atacante.invalid')
+        .type('form')
+        .send({ email: atacante.email, password: SENHA }),
+    );
+    expect(r.status).toBe(303);
+    expect(cookieDe(r, 'hub_retomada')).toBeUndefined(); // nenhum passe
+    // a senha nem foi conferida: nenhum evento novo da conta (nem login, nem falha)
+    expect(
+      await db.auditEvent.count({ where: { targetUserId: atacante.id } }),
+    ).toBe(antes);
+    // a vítima, ao seguir, cai na tela normal com o aviso — nunca logada como o atacante
+    const a = await f.autorizar(vitima, 'cms');
+    expect(a.headers.location).not.toMatch(/retomar/);
+    expect(a.headers.location).toMatch(/\?erro=expirado$/);
+  });
+
+  it('ATAQUE sem cabeçalhos de origem (sem Sec-Fetch-Site nem Origin/Referer) → recusado', async () => {
+    const u = await pessoa();
+    const uid = await abrir(new Pote(), 'cms');
+    const r = await enviar(new Pote(), uid, u.email);
+    expect(r.status).toBe(303);
+    expect(cookieDe(r, 'hub_retomada')).toBeUndefined();
+  });
+
+  it('Origin de outro site sem Sec-Fetch-Site → recusado; Origin do próprio issuer → aceito', async () => {
+    const u = await pessoa();
+    const fora = await request(srv)
+      .post(`/oidc/interaction/${await abrir(new Pote(), 'cms')}/login`)
+      .set('Origin', 'https://atacante.invalid')
+      .type('form')
+      .send({ email: u.email, password: SENHA });
+    expect(cookieDe(fora, 'hub_retomada')).toBeUndefined();
+    const pote = new Pote();
+    const uid = await abrir(pote, 'cms');
+    await vencer(uid);
+    const dentro = await request(srv)
+      .post(`/oidc/interaction/${uid}/login`)
+      .set('Cookie', pote.header())
+      .set('Origin', new URL(ISSUER).origin)
+      .type('form')
+      .send({ email: u.email, password: SENHA });
+    expect(cookieDe(dentro, 'hub_retomada')).toMatch(/HttpOnly/i);
+  });
+
+  it('o passe usado fica marcado NO BANCO (uso único também entre instâncias)', async () => {
+    const u = await pessoa();
+    const pote = new Pote();
+    const uid = await abrir(pote, 'cms');
+    await vencer(uid);
+    pote.guardar(await enviarDaTela(pote, uid, u.email));
+    const a = pote.guardar(await f.autorizar(pote, 'cms'));
+    await seguir(pote, a.headers.location);
+    expect(
+      await db.oidcPayload.count({ where: { type: 'RetomadaUsada' } }),
+    ).toBeGreaterThan(0);
   });
 });

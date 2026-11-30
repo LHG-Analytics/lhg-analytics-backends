@@ -1,6 +1,7 @@
 import {
   assinarRetomada,
   avisoValido,
+  envioDaTelaDeLogin,
   lerRetomada,
   PassesUsados,
   RETOMADA_TTL_S,
@@ -49,5 +50,45 @@ describe('passe de retomada do login (tela vencida)', () => {
       expect(avisoValido(a)).toBe(true);
     for (const a of ['', 'x', '<script>', undefined])
       expect(avisoValido(a)).toBe(false);
+  });
+});
+
+describe('anti login-CSRF da retomada (envioDaTelaDeLogin)', () => {
+  const O = ['https://hub.lhgmoteis.com.br'];
+  it('aceita o envio da própria tela', () => {
+    expect(envioDaTelaDeLogin({ 'sec-fetch-site': 'same-origin' }, O)).toBe(
+      true,
+    );
+    expect(envioDaTelaDeLogin({ origin: O[0] }, O)).toBe(true);
+    expect(envioDaTelaDeLogin({ referer: `${O[0]}/entrar?uid=x` }, O)).toBe(
+      true,
+    );
+    expect(
+      envioDaTelaDeLogin({ 'sec-fetch-site': 'same-site', origin: O[0] }, O),
+    ).toBe(true);
+  });
+  it('recusa outro site, origem desconhecida e ausência de origem', () => {
+    expect(
+      envioDaTelaDeLogin({ 'sec-fetch-site': 'cross-site', origin: O[0] }, O),
+    ).toBe(false);
+    expect(envioDaTelaDeLogin({ 'sec-fetch-site': 'none' }, O)).toBe(false);
+    expect(envioDaTelaDeLogin({ origin: 'https://atacante.invalid' }, O)).toBe(
+      false,
+    );
+    expect(
+      envioDaTelaDeLogin(
+        {
+          'sec-fetch-site': 'same-site',
+          origin: 'https://outro.lhgmoteis.com.br',
+        },
+        O,
+      ),
+    ).toBe(false);
+    expect(envioDaTelaDeLogin({ origin: 'null' }, O)).toBe(false);
+    expect(envioDaTelaDeLogin({}, O)).toBe(false);
+    // sem Sec-Fetch-Site e sem Origin, com Referer de OUTRO site
+    expect(
+      envioDaTelaDeLogin({ referer: 'https://atacante.invalid/pagina' }, O),
+    ).toBe(false);
   });
 });
