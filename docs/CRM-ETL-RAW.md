@@ -62,6 +62,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA raw TO crm_etl_lhg;
 - **A1, gênero pelo 1º nome:** `clientes.genero` (F/M) e `clientes.genero_fonte` (automo/nome), calculados em memória a partir de um dicionário de 1º nome por unidade, montado dos próprios cadastros do Automo (`crm-etl.genero.ts`). `sexo` passa a ser o valor bruto do Automo (MASCULINO, FEMININO, OUTRO). O 1º nome nunca vai para o raw.
 - **A7, CPFs genéricos:** lista fixa em `crm-etl.doc.ts` (`CPFS_GENERICOS`). Esses CPFs não viram doc_hash.
 - **Reservas, Guia e site:** `reservas.programada_guia` (reserva_programada_guia do Automo; true = Guia agendado, GUIA_SCHEDULED; false = imediato ou outro canal) e `reservas.valor_pago_site` (só no site, origem 4: soma dos lançamentos RESERVA "cabeça" de novo_lancamento, sem id_contapagarreceber e não excluídos — o valor PAGO, como no dashboard de Reservas; nulo nos outros canais). Com elas o CRM reproduz os canais do Analytics (GUIA_GO/GUIA_SCHEDULED, WEBSITE_IMMEDIATE/SCHEDULED).
+- **Pacotes das reservas:** `reservas_pacotes`, 1 linha por pacote usado (o Automo não tem quantidade: dois iguais = duas linhas), de `pacotesprodutosutilizados_reserva` → `pacotedeprodutos_utilizado` → `pacotedeprodutos`. `id_pacote_uso` = `itens_consumo.id_pacote`: o valor VENDIDO é a soma desses itens (só existe se a estadia aconteceu); `valor_catalogo` é o preço ATUAL do catálogo, só referência. Excluídos também vão (`excluido_em`; o CRM filtra). Gravação por RESERVA: as linhas das reservas do bloco são substituídas (pacote removido some). Tabela **opcional**: enquanto a migration do CRM não a cria, o job pula só ela, sem falhar o bloco. Unidade sem SELECT nas 3 tabelas: não lê e não substitui nada.
 - **A3, motivo de exclusão do consumo:** `itens_consumo.motivo_exclusao` (`taxa`, `complemento`, `danificado` ou nulo = consumo real), pelo tipo de produto e pela descrição (`crm-etl.motivo.ts`; o Automo não tem flag para isso). `danificado`: reembolso de dano/perda (TAXA DE REEMBOLSO, copo quebrado, chave perdida, mau uso, alagamento; no LIV, copas rotas, sábanas manchadas, daño). `complemento`: ajuste de tarifa (COMPLEMENTO DE TARIFA, ajuste de app de entrega) e acessório a preço zero (ITENS EXTRAS/DIVERSOS, porción de limón). `taxa`: caução, empréstimo, estacionamento, taxa de piscina/arrumação e roupa de cama/banho extra cobrada. O item continua no valor da estadia e nos checksums.
 
 ## DDL proposta
@@ -195,6 +196,21 @@ CREATE TABLE raw.reservas (
   atualizado_em timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (unidade, id_reserva)
 );
+
+CREATE TABLE raw.reservas_pacotes (
+  unidade text NOT NULL,
+  id_pacote_uso bigint NOT NULL,
+  id_reserva bigint NOT NULL,
+  pacote_id bigint,
+  pacote text,
+  usado_em timestamptz,
+  excluido_em timestamptz,
+  valor_catalogo numeric(15,2),
+  atualizado_em timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (unidade, id_pacote_uso)
+);
+
+CREATE INDEX ON raw.reservas_pacotes (unidade, id_reserva);
 
 CREATE INDEX ON raw.pessoas_estadia (unidade, id_estadia);
 

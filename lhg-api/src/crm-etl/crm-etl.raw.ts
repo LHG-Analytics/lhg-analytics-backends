@@ -7,8 +7,9 @@
  *  - upsert: chave natural (unidade + id do Automo); a releitura atualiza.
  *  - filhos: as linhas de uma estadia são SUBSTITUÍDAS por inteiro a cada
  *    leitura (item cancelado ou acompanhante removido no Automo some no CRM).
+ *  - porReserva: igual, mas por RESERVA (pacote removido da reserva some no CRM).
  */
-export type Modo = 'upsert' | 'filhos';
+export type Modo = 'upsert' | 'filhos' | 'porReserva';
 
 export interface Coluna {
   nome: string;
@@ -23,12 +24,21 @@ export interface TabelaRaw {
   modo: Modo;
   chave: string[];
   colunas: Coluna[];
+  /**
+   * Tabela criada depois pela migration do CRM: se ainda não existir no
+   * destino, o job pula SÓ ela (sem falhar o bloco). Assim o deploy do job não
+   * depende da ordem em relação à migration.
+   */
+  opcional?: boolean;
 }
 
 const c = (nome: string, tipo: string, nulo = false, manterSeNulo = false): Coluna => ({ nome, tipo, nulo, manterSeNulo });
 const hash = [c('doc_hash', 'text', true), c('doc_tipo', 'text', true), c('doc_key_id', 'text', true)];
 
-export const TABELAS_RAW: Record<'estadias' | 'pessoas' | 'clientes' | 'itens' | 'pacotes' | 'reservas', TabelaRaw> = {
+export const TABELAS_RAW: Record<
+  'estadias' | 'pessoas' | 'clientes' | 'itens' | 'pacotes' | 'reservas' | 'reservasPacotes',
+  TabelaRaw
+> = {
   estadias: {
     nome: 'estadias',
     modo: 'upsert',
@@ -162,10 +172,28 @@ export const TABELAS_RAW: Record<'estadias' | 'pessoas' | 'clientes' | 'itens' |
       ...hash,
     ],
   },
+  // Pacotes ligados à reserva (1 linha por pacote usado). O valor VENDIDO está nos
+  // itens da estadia: itens_consumo.id_pacote = id_pacote_uso.
+  reservasPacotes: {
+    nome: 'reservas_pacotes',
+    modo: 'porReserva',
+    chave: ['unidade', 'id_pacote_uso'],
+    opcional: true,
+    colunas: [
+      c('unidade', 'text'),
+      c('id_pacote_uso', 'bigint'), // pacotedeprodutos_utilizado.id (= itens_consumo.id_pacote)
+      c('id_reserva', 'bigint'), // pacotesprodutosutilizados_reserva.reserva_id
+      c('pacote_id', 'bigint', true), // pacotedeprodutos_utilizado.id_origem
+      c('pacote', 'text', true), // pacotedeprodutos.nome (catálogo)
+      c('usado_em', 'timestamptz', true), // pacotedeprodutos_utilizado.data, fuso da unidade
+      c('excluido_em', 'timestamptz', true), // dataexclusao (o CRM filtra)
+      c('valor_catalogo', 'numeric(15,2)', true), // preço ATUAL do catálogo (só referência)
+    ],
+  },
 };
 
 /** Ordem de gravação dentro da transação. */
-export const ORDEM_GRAVACAO = ['estadias', 'clientes', 'pessoas', 'itens', 'pacotes', 'reservas'] as const;
+export const ORDEM_GRAVACAO = ['estadias', 'clientes', 'pessoas', 'itens', 'pacotes', 'reservas', 'reservasPacotes'] as const;
 
 /** DDL proposta ao CRM (o job NÃO cria tabelas: quem cria é a migration do CRM). */
 export function ddlRaw(schema: string): string {
@@ -182,6 +210,7 @@ export function ddlRaw(schema: string): string {
     `CREATE INDEX ON ${schema}.itens_consumo (unidade, id_estadia);`,
     `CREATE INDEX ON ${schema}.pacotes_estadia (unidade, id_estadia);`,
     `CREATE INDEX ON ${schema}.estadias (unidade, dia_comercial);`,
+    `CREATE INDEX ON ${schema}.reservas_pacotes (unidade, id_reserva);`,
     `CREATE INDEX ON ${schema}.pessoas_estadia (doc_hash) WHERE doc_hash IS NOT NULL;`,
     `CREATE INDEX ON ${schema}.clientes (doc_hash) WHERE doc_hash IS NOT NULL;`,
     `CREATE TABLE ${schema}.etl_runs (

@@ -76,6 +76,16 @@ export interface LinhaItem {
   preco: string;
   lancado: string | null;
 }
+/** Pacote ligado a uma reserva (crm-etl.sql.ts, SQL_PACOTES_RESERVA). */
+export interface LinhaPacoteReserva {
+  id_pacote_uso: string;
+  id_reserva: string;
+  pacote_id: string | null;
+  pacote: string | null;
+  usado: string | null;
+  excluido: string | null;
+  valor_catalogo: string | null;
+}
 export interface LinhaReserva {
   id_reserva: string;
   loc: string | null;
@@ -184,6 +194,17 @@ export interface RawPacote {
   quantidade: string;
   valor_total: string;
 }
+export interface RawReservaPacote {
+  unidade: string;
+  id_pacote_uso: string;
+  id_reserva: string;
+  pacote_id: string | null;
+  pacote: string | null;
+  usado_em: string | null;
+  excluido_em: string | null;
+  /** Preço ATUAL do catálogo, só referência: o vendido está em itens_consumo (id_pacote). */
+  valor_catalogo: string | null;
+}
 export interface RawReserva extends Hash {
   unidade: string;
   id_reserva: string;
@@ -218,6 +239,9 @@ export interface LoteRaw {
   itens: RawItem[];
   pacotes: RawPacote[];
   reservas: RawReserva[];
+  reservasPacotes: RawReservaPacote[];
+  /** Reservas cujos pacotes foram LIDOS neste bloco (o destino substitui só elas). */
+  idsReservasComPacotes: string[];
   checksums: Record<string, ChecksumDia>;
 }
 
@@ -278,6 +302,8 @@ export interface EntradaTransformar {
   tabelas: Map<string, string>;
   /** Dicionário 1º nome → gênero da unidade (A1); sem ele, só o sexo do Automo. */
   generos?: ReadonlyMap<string, Genero>;
+  /** Pacotes das reservas do lote; ausente = não lidos (sem permissão): nada é substituído. */
+  pacotesReserva?: LinhaPacoteReserva[];
 }
 
 export function transformar(e: EntradaTransformar): LoteRaw {
@@ -476,5 +502,28 @@ export function transformar(e: EntradaTransformar): LoteRaw {
   const diaDa = new Map(estadias.map((s) => [s.id_estadia, s.dia_comercial]));
   for (const i of itens) checksums[diaDa.get(i.id_estadia)!].itens++;
 
-  return { estadias, pessoas, clientes: [...clientes.values()], itens, pacotes, reservas, checksums };
+  // Pacotes das reservas: só quando foram lidos (sem leitura, nada é substituído).
+  const reservasPacotes: RawReservaPacote[] = (e.pacotesReserva ?? []).map((p) => ({
+    unidade: un.slug,
+    id_pacote_uso: p.id_pacote_uso,
+    id_reserva: p.id_reserva,
+    pacote_id: p.pacote_id,
+    pacote: p.pacote,
+    usado_em: isoLocal(p.usado, un.fuso),
+    excluido_em: isoLocal(p.excluido, un.fuso),
+    valor_catalogo: p.valor_catalogo,
+  }));
+  const idsReservasComPacotes = e.pacotesReserva ? reservas.map((r) => r.id_reserva) : [];
+
+  return {
+    estadias,
+    pessoas,
+    clientes: [...clientes.values()],
+    itens,
+    pacotes,
+    reservas,
+    reservasPacotes,
+    idsReservasComPacotes,
+    checksums,
+  };
 }
