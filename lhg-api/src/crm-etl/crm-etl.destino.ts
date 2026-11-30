@@ -37,6 +37,7 @@ export const contar = (lote: LoteRaw): Contagens => ({
   itens: lote.itens.length,
   pacotes: lote.pacotes.length,
   reservas: lote.reservas.length,
+  reservasPacotes: lote.reservasPacotes.length,
 });
 
 const LOTE_SQL = 1000;
@@ -99,6 +100,12 @@ export class DestinoPg implements DestinoCrm {
     );
   }
 
+  /** A tabela existe no schema de destino? (to_regclass: barato, sem erro se não existir) */
+  private async existe(cli: { query: Pool['query'] }, nome: string): Promise<boolean> {
+    const r = await cli.query('SELECT to_regclass($1) IS NOT NULL AS ok', [`${this.schema}.${nome}`]);
+    return !!r.rows[0]?.ok;
+  }
+
   async gravar(exec: ExecucaoEtl, lote: LoteRaw): Promise<Contagens> {
     const cli = await this.pool.connect();
     try {
@@ -111,10 +118,19 @@ export class DestinoPg implements DestinoCrm {
       for (const k of ORDEM_GRAVACAO) {
         const t = TABELAS_RAW[k];
         const linhas = lote[k] as object[];
+        // Tabela nova ainda não criada pela migration do CRM: pula só ela.
+        if (t.opcional && !(await this.existe(cli, t.nome))) continue;
         if (t.modo === 'filhos' && ids.length) {
           await cli.query(`DELETE FROM ${this.t(t.nome)} WHERE unidade = $1 AND id_estadia = ANY($2::bigint[])`, [
             exec.unidade,
             ids,
+          ]);
+        }
+        // Só as reservas cujos pacotes foram LIDOS neste bloco (sem leitura, não apaga nada).
+        if (t.modo === 'porReserva' && lote.idsReservasComPacotes.length) {
+          await cli.query(`DELETE FROM ${this.t(t.nome)} WHERE unidade = $1 AND id_reserva = ANY($2::bigint[])`, [
+            exec.unidade,
+            lote.idsReservasComPacotes,
           ]);
         }
         const sql = this.sqlUpsert(t);
@@ -193,6 +209,10 @@ export class DestinoMemoria implements DestinoCrm {
       const tab = copia.get(t.nome) ?? new Map<string, Record<string, unknown>>();
       if (t.modo === 'filhos') {
         for (const [chave, l] of tab) if (l.unidade === exec.unidade && ids.has(l.id_estadia as string)) tab.delete(chave);
+      }
+      if (t.modo === 'porReserva') {
+        const rs = new Set(lote.idsReservasComPacotes);
+        for (const [chave, l] of tab) if (l.unidade === exec.unidade && rs.has(l.id_reserva as string)) tab.delete(chave);
       }
       for (const linha of lote[k] as unknown as Record<string, unknown>[]) {
         const chave = t.chave.map((c) => String(linha[c])).join('|');

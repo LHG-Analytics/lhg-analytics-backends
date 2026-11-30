@@ -386,7 +386,7 @@ describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATAB
     d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
     const e = entrada(cpfGerado(), cpfGerado());
     const cont = await d.gravar(exec(), tr.transformar(e));
-    assert.deepEqual(cont, { estadias: 2, clientes: 2, pessoas: 2, itens: 3, pacotes: 1, reservas: 2 });
+    assert.deepEqual(cont, { estadias: 2, clientes: 2, pessoas: 2, itens: 3, pacotes: 1, reservas: 2, reservasPacotes: 0 });
     e.itens = e.itens.filter((i) => i.id_item !== "1");
     await d.gravar(exec({ ate: "2026-11-18T00:00:00.000" }), tr.transformar(e));
     await d.gravar(exec({ ate: "2026-11-18T00:00:00.000" }), tr.transformar({ ...e, estadias: [], itens: [], pessoas: [], reservas: [{ ...e.reservas[0] }] }));
@@ -591,5 +591,100 @@ describe("reservas: Guia agendado e valor pago do site", () => {
   test("raw.reservas tem as duas colunas", () => {
     const nomes = raw.TABELAS_RAW.reservas.colunas.map((c) => c.nome);
     assert.ok(nomes.includes("programada_guia") && nomes.includes("valor_pago_site"));
+  });
+});
+
+describe("pacotes das reservas (raw.reservas_pacotes)", () => {
+  const sql = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+  const pac = (id, reserva, extra = {}) => ({
+    id_pacote_uso: id, id_reserva: reserva, pacote_id: "30", pacote: "PACOTE ROMANTICO",
+    usado: "2026-11-15T21:00:00.000", excluido: null, valor_catalogo: "120.00", ...extra,
+  });
+
+  test("SQL: capacidade com to_regclass e consulta sem dado pessoal", () => {
+    assert.match(sql.SQL_CAPACIDADES, /to_regclass\('pacotesprodutosutilizados_reserva'\)/);
+    assert.match(sql.SQL_CAPACIDADES, /AS pode_pacotes/);
+    assert.match(sql.SQL_PACOTES_RESERVA, /pr\.reserva_id = ANY\(\$1::int\[\]\)/);
+    assert.doesNotMatch(sql.SQL_PACOTES_RESERVA, /pessoa|identificador|telefone|email/i);
+  });
+
+  test("transformar: 1 linha por pacote usado, fuso da unidade, excluídos também vão", () => {
+    const e = entrada(cpfGerado(), cpfGerado());
+    e.pacotesReserva = [pac("900", "70"), pac("901", "70", { excluido: "2026-11-15T22:00:00.000" })];
+    const lote = tr.transformar(e);
+    assert.equal(lote.reservasPacotes.length, 2);
+    const [a, b] = lote.reservasPacotes;
+    assert.deepEqual(a, {
+      unidade: "lush_ipiranga", id_pacote_uso: "900", id_reserva: "70", pacote_id: "30",
+      pacote: "PACOTE ROMANTICO", usado_em: "2026-11-15T21:00:00-03:00", excluido_em: null, valor_catalogo: "120.00",
+    });
+    assert.equal(b.excluido_em, "2026-11-15T22:00:00-03:00");
+    assert.deepEqual(lote.idsReservasComPacotes.sort(), ["70", "71"]);
+  });
+
+  test("sem leitura (sem permissão): nenhuma linha e nada a substituir", () => {
+    const lote = tr.transformar(entrada(cpfGerado(), cpfGerado()));
+    assert.deepEqual(lote.reservasPacotes, []);
+    assert.deepEqual(lote.idsReservasComPacotes, []);
+  });
+
+  test("destino: substitui por reserva (pacote removido some); sem leitura, mantém", async () => {
+    const d = new dst.DestinoMemoria();
+    const e = entrada(cpfGerado(), cpfGerado());
+    e.pacotesReserva = [pac("900", "70"), pac("901", "70")];
+    await d.gravar(exec(), tr.transformar(e));
+    assert.deepEqual(d.linhas("reservas_pacotes").map((p) => p.id_pacote_uso).sort(), ["900", "901"]);
+    // Releitura: o 901 foi removido da reserva no Automo.
+    e.pacotesReserva = [pac("900", "70")];
+    await d.gravar(exec(), tr.transformar(e));
+    assert.deepEqual(d.linhas("reservas_pacotes").map((p) => p.id_pacote_uso), ["900"]);
+    // Bloco sem leitura de pacotes: não apaga nada.
+    delete e.pacotesReserva;
+    await d.gravar(exec(), tr.transformar(e));
+    assert.deepEqual(d.linhas("reservas_pacotes").map((p) => p.id_pacote_uso), ["900"]);
+  });
+
+  test("contrato: chave (unidade, id_pacote_uso), modo porReserva, tabela opcional", () => {
+    const t = raw.TABELAS_RAW.reservasPacotes;
+    assert.equal(t.nome, "reservas_pacotes");
+    assert.deepEqual(t.chave, ["unidade", "id_pacote_uso"]);
+    assert.equal(t.modo, "porReserva");
+    assert.equal(t.opcional, true);
+    assert.deepEqual(t.colunas.map((c) => c.nome), [
+      "unidade", "id_pacote_uso", "id_reserva", "pacote_id", "pacote", "usado_em", "excluido_em", "valor_catalogo",
+    ]);
+  });
+});
+
+describe("destino Pg: reservas_pacotes", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const schema = `crm_raw_pac_${crypto.randomBytes(4).toString("hex")}`;
+  let pg, c, d;
+  after(async () => {
+    await d?.fechar();
+    if (c) { await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); await c.end(); }
+  });
+  const pac = (id, reserva) => ({ id_pacote_uso: id, id_reserva: reserva, pacote_id: "30", pacote: "P", usado: null, excluido: null, valor_catalogo: null });
+
+  test("tabela ainda não criada pelo CRM: o bloco grava o resto e pula só ela; criada, substitui por reserva", async () => {
+    pg = require("pg");
+    c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(raw.ddlRaw(schema));
+    await c.query(`DROP TABLE ${schema}.reservas_pacotes`);
+    d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
+    const e = entrada(cpfGerado(), cpfGerado());
+    e.pacotesReserva = [pac("900", "70")];
+    await d.gravar(exec(), tr.transformar(e)); // não falha
+    const q = async (s) => (await c.query(s)).rows;
+    assert.equal((await q(`SELECT count(*)::int n FROM ${schema}.estadias`))[0].n, 2);
+
+    await c.query(`CREATE TABLE ${schema}.reservas_pacotes (unidade text NOT NULL, id_pacote_uso bigint NOT NULL, id_reserva bigint NOT NULL,
+      pacote_id bigint, pacote text, usado_em timestamptz, excluido_em timestamptz, valor_catalogo numeric(15,2),
+      atualizado_em timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (unidade, id_pacote_uso))`);
+    e.pacotesReserva = [pac("900", "70"), pac("901", "70")];
+    await d.gravar(exec(), tr.transformar(e));
+    e.pacotesReserva = [pac("901", "70")];
+    await d.gravar(exec(), tr.transformar(e));
+    assert.deepEqual((await q(`SELECT id_pacote_uso::text FROM ${schema}.reservas_pacotes ORDER BY 1`)).map((r) => r.id_pacote_uso), ["901"]);
   });
 });
