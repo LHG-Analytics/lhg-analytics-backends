@@ -46,6 +46,7 @@ import {
   RETOMADA_COOKIE,
 } from './oidc-retomada';
 import { lerMaxHoras, OutboxWorker } from './oidc-outbox';
+import { rotaDasFontes } from './oidc-fontes';
 import { limitadorDoOidc } from './oidc-rate-limit';
 import { filtroDoToken, registrarLogsDoToken } from './oidc-token-auth';
 import { limparVencidos, prismaAdapter } from './prisma-adapter';
@@ -590,6 +591,12 @@ export async function mountOidc(
     );
     next();
   });
+  // Fontes das páginas (font-src 'self'): antes do rate limit, para que o
+  // carregamento da página não gaste a cota de tentativas do IP.
+  express.use(
+    '/oidc/fontes',
+    rotaDasFontes((m) => logger.warn(m)),
+  );
   // Rate limit por IP REAL (o bloqueio principal continua por conta).
   if (opcoes.limitarTaxa !== false) express.use('/oidc', limitadorDoOidc());
   express.use(
