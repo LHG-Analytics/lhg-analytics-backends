@@ -463,10 +463,12 @@ describe('1d-D3: logout e back-channel', () => {
       expect(pag.text).toContain('Sair de todos os sistemas da LHG?');
       expect(pag.text).toMatch(/name="logout"[^>]*>Sair<\/button>/);
       expect(pag.text).toContain('>Continuar conectado</button>');
-      expect(pag.text).toContain('#4A3059');
+      expect(pag.text).toContain('#9966CC');
       // O mesmo cartão com a marca SVG e o mosaico de fundo (CSS puro).
       expect(pag.text).toContain('<svg class="marca"');
-      expect(pag.text).toContain('linear-gradient(160deg');
+      expect(pag.text).toContain('radial-gradient(ellipse');
+      // Fontes da marca só da própria origem (/oidc/fontes).
+      expect(pag.text).toContain('url(/auth/oidc/fontes/anton-latin.woff2)');
       expect(pag.text).not.toMatch(/\sstyle="/);
       expect(pag.text).toContain('prefers-color-scheme:dark');
       expect(pag.text).not.toContain('<script');
@@ -474,6 +476,7 @@ describe('1d-D3: logout e back-channel', () => {
       const csp = pag.headers['content-security-policy'];
       expect(csp).not.toContain('unsafe-inline');
       expect(csp).toMatch(/script-src 'report-sample'(;|$)/);
+      expect(csp).toMatch(/font-src 'self'(;|$)/);
       // O <style> é liberado pelo hash dele.
       const estilo = /<style>([\s\S]*?)<\/style>/.exec(pag.text)![1];
       const h = crypto
@@ -515,11 +518,11 @@ describe('1d-D3: logout e back-channel', () => {
         .get(local(ISSUER, new URL(r.headers.location, ISSUER).toString()))
         .set('Cookie', pote.header());
       expect(ok.text).toContain('Você saiu.');
-      expect(ok.text).toContain('#4A3059');
+      expect(ok.text).toContain('#9966CC');
       expect(ok.text).toContain('<svg class="marca"');
       const e = await request(srv).get('/oidc/auth').query({ client_id: 'x' });
       expect(e.status).toBe(400);
-      expect(e.text).toContain('#4A3059');
+      expect(e.text).toContain('#9966CC');
       expect(e.headers['content-security-policy']).not.toContain(
         'unsafe-inline',
       );

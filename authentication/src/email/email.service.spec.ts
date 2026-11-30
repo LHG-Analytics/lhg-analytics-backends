@@ -136,10 +136,14 @@ describe('e-mail do convite', () => {
     expect(m.texto).toContain('Convite válido até: Sem prazo de validade');
   });
 
-  it('moldura do HUB: tabelas e CSS inline (600 px), faixa roxa com o logo BRANCO e o selo HUB em HTML, botão sólido com VML para o Outlook, link por extenso, rodapé com suporte e "não responda"', () => {
+  it('moldura do HUB: tabelas e CSS inline (600 px), faixa PRETA com o logo BRANCO e o selo HUB roxo em HTML, botão roxo com texto preto (AA) com VML para o Outlook, link por extenso, rodapé com suporte e "não responda"', () => {
     const { html, texto } = emailDoConvite(base);
     expect(html).toContain('max-width:600px');
-    expect(html).toContain('bgcolor="#4A3059"');
+    expect(html).toContain('bgcolor="#0D0D0D"');
+    expect(html).toContain(
+      'font-weight:700;color:#0D0D0D;text-decoration:none;border-radius:8px;background:#9966CC;',
+    );
+    expect(html).not.toContain('#4A3059');
     expect(html).toContain(`src="${LOGO_PADRAO}"`);
     expect(html).toContain('width="117" height="36" alt="LHG"');
     expect(html).toMatch(/>HUB<\/span>/);
