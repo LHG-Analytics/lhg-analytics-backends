@@ -91,7 +91,7 @@ export const systemsRequired = () =>
 export const profileRequired = () =>
   erro400(
     'ROLE_UNIT_REQUIRED',
-    'role e unit são obrigatórios para o acesso ao Analytics',
+    'Escolha o perfil e a unidade da pessoa para liberar o Analytics',
   );
 export const cpfRequired = () =>
   erro400('CPF_REQUIRED', 'O CPF é obrigatório para o acesso ao Analytics');
