@@ -9,6 +9,7 @@ import * as jwt from 'jsonwebtoken';
 import { JWK, SignJWT, importJWK } from 'jose';
 import * as request from 'supertest';
 import { AccessService } from '../access/access.service';
+import { JwtStrategy } from '../auth/strategies/jwt.strategy';
 import { GoogleController } from '../google/google.controller';
 import {
   COOKIE_FLUXO,
@@ -887,15 +888,34 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
   it('11. back-channel válido → 200 e os refresh tokens da pessoa caem (POST /api/refresh dá 401); auditoria sem o token', async () => {
     const u = await pessoa();
     const pote = new Pote();
-    await entrarPeloHub(pote, u.email);
+    const { cb } = await entrarPeloHub(pote, u.email);
     expect((await refresh(pote)).status).toBe(200);
     const p2 = new Pote(); // depois do refresh acima, o pote tem o refresh novo
     p2.guardar(await refresh(pote));
+    // O guard do authentication (JwtStrategy) com o access_token REAL do
+    // cookie que o callback entregou (o mapa de revogações é do processo).
+    const estrategia = new JwtStrategy({ get: () => JWT_TESTE } as any);
+    const valida = (res: request.Response) =>
+      estrategia.validate(
+        jwt.verify(valor(cookie(res, 'access_token'))!, JWT_TESTE) as any,
+      );
+    await expect(valida(cb)).resolves.toMatchObject({ id: u.id });
+    // O iat do JWT é em segundos e um token do MESMO segundo da revogação vale:
+    // espera virar o segundo para o access_token acima ser "anterior".
+    await new Promise((ok) => setTimeout(ok, 1100));
     const r = await backchannel(
       await logoutToken({ sub: u.publicId, sid: 'sid-x' }),
     );
     expect(r.status).toBe(200);
     expect(r.text).toBe('');
+    // Sessões revogadas a partir de agora: o access_token já emitido cai (401),
+    // em vez de valer até expirar.
+    const marcado = await db.user.findUniqueOrThrow({ where: { id: u.id } });
+    expect(marcado.sessoesRevogadasEm).toBeInstanceOf(Date);
+    await expect(valida(cb)).rejects.toThrow('Sessão encerrada');
+    // Um login NOVO depois do Sair vale normalmente.
+    const novo = await entrarPeloHub(new Pote(), u.email);
+    await expect(valida(novo.cb)).resolves.toMatchObject({ id: u.id });
     expect(r.headers['cache-control']).toBe('no-store');
     expect((await refresh(p2)).status).toBe(401);
     const [ev] = await db.auditEvent.findMany({

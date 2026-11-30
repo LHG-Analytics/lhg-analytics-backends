@@ -21,6 +21,7 @@ import {
 } from '../access/access.service';
 import { LoginLockService } from '../access/login-lock.service';
 import { compareOrDummy, hashPassword, needsRehash } from '../common/password';
+import { registrarRevogacao } from './sessoes-revogadas';
 
 const CREDENCIAIS_INVALIDAS = 'Email ou senha incorretos';
 const SENHA_ATUAL_INCORRETA = 'Senha atual incorreta';
@@ -325,11 +326,22 @@ export class AuthService {
     };
   }
 
+  /**
+   * Revoga os refresh tokens E marca "sessões revogadas a partir de agora":
+   * os access_tokens já emitidos (JWT sem estado) passam a ser recusados pelos
+   * guards (sessoes-revogadas.ts), em vez de valerem até expirar.
+   */
   async revokeAllUserTokens(userId: number) {
+    const agora = new Date();
     await this.prisma.prismaOnline.refreshToken.updateMany({
       where: { userId, revoked: false },
       data: { revoked: true },
     });
+    await this.prisma.prismaOnline.user.update({
+      where: { id: userId },
+      data: { sessoesRevogadasEm: agora },
+    });
+    registrarRevogacao(userId, agora.getTime());
   }
 
   async logout(refreshToken: string) {
