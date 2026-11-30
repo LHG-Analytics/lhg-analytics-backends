@@ -21,6 +21,7 @@ import { Units } from '../auth/decorators/units.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UnitsGuard } from '../auth/guards/units.guard';
+import { HubAdminGuard } from '../auth/guards/hub-admin.guard';
 import {
   AcceptByPasswordDto,
   CreateInvitationDto,
@@ -66,7 +67,8 @@ export class InvitationAcceptController {
 /** Gestão de convites: só ADMIN da LHG, com auditoria. */
 @ApiBearerAuth()
 @ApiTags('Invitations')
-@UseGuards(JwtAuthGuard, RolesGuard, UnitsGuard)
+// Gestão: ADMIN/LHG E, com HUB_ADMIN_REGRA=flag, a permissão 'hub-admin' (HubAdminGuard).
+@UseGuards(JwtAuthGuard, RolesGuard, UnitsGuard, HubAdminGuard)
 @Roles('ADMIN')
 @Units('LHG')
 @Controller('invitations')
