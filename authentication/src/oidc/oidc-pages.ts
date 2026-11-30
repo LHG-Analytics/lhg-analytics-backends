@@ -161,6 +161,8 @@ export function cspComScript(
 export function mensagemDeErro(codigo: string | undefined): string | null {
   if (!codigo) return null;
   if (codigo === 'credenciais') return 'E-mail ou senha incorretos';
+  if (codigo === 'expirado') return 'Sua tela de login expirou. Entre de novo.';
+  if (codigo === 'inativo') return 'Seu acesso está desativado.';
   if (codigo === 'no_invite') return SEM_CONVITE;
   if (codigo === 'cancelled') return 'Login com Google cancelado.';
   if (codigo === 'google_off') return 'Login com Google indisponível.';
