@@ -9,6 +9,8 @@ import { JwtStrategy } from './strategies/jwt.strategy';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { RolesGuard } from './guards/roles.guard';
 import { UnitsGuard } from './guards/units.guard';
+import { SessoesRevogadasController } from './sessoes-revogadas.controller';
+import { SessoesRevogadasService } from './sessoes-revogadas.service';
 
 @Module({
   imports: [
@@ -27,8 +29,14 @@ import { UnitsGuard } from './guards/units.guard';
       }),
     }),
   ],
-  providers: [AuthService, JwtStrategy, RolesGuard, UnitsGuard],
-  controllers: [AuthController],
+  providers: [
+    AuthService,
+    JwtStrategy,
+    RolesGuard,
+    UnitsGuard,
+    SessoesRevogadasService,
+  ],
+  controllers: [AuthController, SessoesRevogadasController],
   exports: [
     AuthService,
     JwtStrategy,

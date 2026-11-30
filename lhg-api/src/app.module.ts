@@ -19,6 +19,7 @@ import { PainelModule } from './painel/painel.module';
 import { ReplicaModule } from './replica/replica.module';
 import { NpsModule } from './nps/nps.module';
 import { CrmEtlModule } from './crm-etl/crm-etl.module';
+import { SessoesRevogadasService } from './auth/sessoes-revogadas.service';
 
 @Module({
   imports: [
@@ -51,6 +52,8 @@ import { CrmEtlModule } from './crm-etl/crm-etl.module';
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
     },
+    // Logout no HUB: lê as sessões revogadas do authentication a cada 15 s.
+    SessoesRevogadasService,
   ],
 })
 export class AppModule {}

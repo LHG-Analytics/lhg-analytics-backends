@@ -50,6 +50,10 @@ model User {
     lockedUntil        DateTime?
     lockLevel          Int       @default(0)
 
+    // "Sessões revogadas a partir de": access_tokens emitidos antes disso são
+    // recusados pelos guards (logout no HUB, refresh reusado). Nulo = nunca.
+    sessoesRevogadasEm DateTime?
+
     createdAt       DateTime       @default(now())
     updatedAt       DateTime       @updatedAt
     refreshTokens   RefreshToken[]
@@ -69,6 +73,8 @@ model User {
     invitationsAccepted Invitation[] @relation("InvitationAcceptedUser")
 
     passwordResets PasswordReset[]
+
+    @@index([sessoesRevogadasEm])
 }
 
 // "Esqueci a senha": link de uso único, 30 min. O token NUNCA é guardado, só o
