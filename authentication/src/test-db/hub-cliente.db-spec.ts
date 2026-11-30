@@ -893,13 +893,12 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
     const p2 = new Pote(); // depois do refresh acima, o pote tem o refresh novo
     p2.guardar(await refresh(pote));
     // O guard do authentication (JwtStrategy) com o access_token REAL do
-    // cookie que o callback entregou.
+    // cookie que o callback entregou (o mapa de revogações é do processo).
+    const estrategia = new JwtStrategy({ get: () => JWT_TESTE } as any);
     const valida = (res: request.Response) =>
-      app
-        .get(JwtStrategy)
-        .validate(
-          jwt.verify(valor(cookie(res, 'access_token'))!, JWT_TESTE) as any,
-        );
+      estrategia.validate(
+        jwt.verify(valor(cookie(res, 'access_token'))!, JWT_TESTE) as any,
+      );
     await expect(valida(cb)).resolves.toMatchObject({ id: u.id });
     // O iat do JWT é em segundos e um token do MESMO segundo da revogação vale:
     // espera virar o segundo para o access_token acima ser "anterior".
