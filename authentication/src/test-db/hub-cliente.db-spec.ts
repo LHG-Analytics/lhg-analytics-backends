@@ -888,18 +888,19 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
   it('11. back-channel válido → 200 e os refresh tokens da pessoa caem (POST /api/refresh dá 401); auditoria sem o token', async () => {
     const u = await pessoa();
     const pote = new Pote();
-    await entrarPeloHub(pote, u.email);
+    const { cb } = await entrarPeloHub(pote, u.email);
     expect((await refresh(pote)).status).toBe(200);
     const p2 = new Pote(); // depois do refresh acima, o pote tem o refresh novo
     p2.guardar(await refresh(pote));
-    // O guard do authentication (JwtStrategy) com o access_token REAL do cookie.
-    const valida = (p: Pote) => {
-      const t = /(?:^|;\s*)access_token=([^;]+)/.exec(p.header())![1];
-      return app
+    // O guard do authentication (JwtStrategy) com o access_token REAL do
+    // cookie que o callback entregou.
+    const valida = (res: request.Response) =>
+      app
         .get(JwtStrategy)
-        .validate(jwt.verify(decodeURIComponent(t), JWT_TESTE) as any);
-    };
-    await expect(valida(p2)).resolves.toMatchObject({ id: u.id });
+        .validate(
+          jwt.verify(valor(cookie(res, 'access_token'))!, JWT_TESTE) as any,
+        );
+    await expect(valida(cb)).resolves.toMatchObject({ id: u.id });
     // O iat do JWT é em segundos e um token do MESMO segundo da revogação vale:
     // espera virar o segundo para o access_token acima ser "anterior".
     await new Promise((ok) => setTimeout(ok, 1100));
@@ -912,11 +913,10 @@ describe('Analytics como cliente do HUB (/api/hub/*)', () => {
     // em vez de valer até expirar.
     const marcado = await db.user.findUniqueOrThrow({ where: { id: u.id } });
     expect(marcado.sessoesRevogadasEm).toBeInstanceOf(Date);
-    await expect(valida(p2)).rejects.toThrow('Sessão encerrada');
+    await expect(valida(cb)).rejects.toThrow('Sessão encerrada');
     // Um login NOVO depois do Sair vale normalmente.
-    const p3 = new Pote();
-    await entrarPeloHub(p3, u.email);
-    await expect(valida(p3)).resolves.toMatchObject({ id: u.id });
+    const novo = await entrarPeloHub(new Pote(), u.email);
+    await expect(valida(novo.cb)).resolves.toMatchObject({ id: u.id });
     expect(r.headers['cache-control']).toBe('no-store');
     expect((await refresh(p2)).status).toBe(401);
     const [ev] = await db.auditEvent.findMany({
