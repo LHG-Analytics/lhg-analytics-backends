@@ -381,9 +381,20 @@ export function marcarManterConectado(provider: any): void {
       get: () => [...campos, 'lembrar'],
     });
   }
+  // A sessão NUNCA é `transient` (nem as já gravadas, ao serem lidas): com a
+  // caixa desmarcada o cookie hub_sso também é persistente, com a validade da
+  // sessão (24 h sem uso, 7 dias). Cookie "de navegador" sumia ao fechar o
+  // navegador enquanto o HUB seguia logado: o cartão caía no /entrar (01/12).
+  if (!Object.getOwnPropertyDescriptor(Sessao.prototype, 'transient')) {
+    Object.defineProperty(Sessao.prototype, 'transient', {
+      configurable: true,
+      get: () => undefined,
+      set: () => {},
+    });
+  }
   const original = Sessao.prototype.loginAccount;
   Sessao.prototype.loginAccount = function (details: { transient?: boolean }) {
-    original.call(this, details);
+    original.call(this, { ...details, transient: false });
     if (details?.transient) delete this.lembrar;
     else this.lembrar = true;
   };
