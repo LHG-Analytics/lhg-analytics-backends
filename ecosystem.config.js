@@ -100,6 +100,12 @@ module.exports = {
         CRM_ETL_REPROCESSAR_DIAS: process.env.CRM_ETL_REPROCESSAR_DIAS,
         // Certificado raiz do Supabase (PEM com \n ou base64): verifica o servidor do CRM.
         CRM_ETL_DB_CA: process.env.CRM_ETL_DB_CA,
+        // Identidade cifrada (raw.clientes_pii). Sem as duas, só a PII fica desligada.
+        // CRM_PII_UNIDADES é explícito (1ª carga: altana).
+        CRM_PII_KEYS: process.env.CRM_PII_KEYS,
+        CRM_PII_UNIDADES: process.env.CRM_PII_UNIDADES,
+        // Commit do deploy (o Render define): vai no raw.pii_runs.versao_job.
+        RENDER_GIT_COMMIT: process.env.RENDER_GIT_COMMIT,
       },
       env_production: {
         PORT: 3010,
