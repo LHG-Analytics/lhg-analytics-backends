@@ -383,16 +383,34 @@ describe("destino Pg da PII", { skip: !process.env.TEST_DATABASE_URL && "sem TES
     const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
     await c.connect();
     await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await c.query(`DROP ROLE IF EXISTS ${papel}`);
     await c.end();
   });
+  // Papel com os MESMOS grants da M1 para o crm_etl_lhg: SELECT só em
+  // unidade, id_cliente, origem_versao e key_id (não lê cifrados nem hashes).
+  const papel = `crm_pii_job_${crypto.randomBytes(4).toString("hex")}`;
+  const senhaTeste = crypto.randomBytes(16).toString("hex"); // só deste banco descartável
 
-  test("universo, estado, exclusões, upsert com text[] e pii_runs", async () => {
+  test("com os grants da M1: universo, estado, exclusões, substituição com text[] e pii_runs", async () => {
     pg = require("pg");
     const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
     await c.connect();
     await c.query(raw.ddlRaw(schema));
     await c.query(pd.ddlPiiTeste(schema));
-    d = new pd.DestinoPiiPg(process.env.TEST_DATABASE_URL, schema);
+    await c.query(`CREATE ROLE ${papel} LOGIN PASSWORD '${senhaTeste}'`);
+    await c.query(`GRANT USAGE ON SCHEMA ${schema} TO ${papel}`);
+    await c.query(`GRANT SELECT (unidade, id_cliente, origem_versao, key_id), INSERT, UPDATE, DELETE ON ${schema}.clientes_pii TO ${papel}`);
+    await c.query(`GRANT SELECT, INSERT, UPDATE ON ${schema}.pii_runs TO ${papel}`);
+    await c.query(`GRANT SELECT ON ${schema}.clientes, ${schema}.lgpd_exclusoes TO ${papel}`);
+    const u = new URL(process.env.TEST_DATABASE_URL);
+    u.username = papel;
+    u.password = senhaTeste;
+    d = new pd.DestinoPiiPg(u.toString(), schema);
+    // O papel de fato não lê os cifrados.
+    const cj = new pg.Client({ connectionString: u.toString() });
+    await cj.connect();
+    await assert.rejects(cj.query(`SELECT nome_enc FROM ${schema}.clientes_pii`), /permission denied/);
+    await cj.end();
     assert.equal(await d.pronto(), true);
     await c.query(`INSERT INTO ${schema}.clientes (unidade, id_cliente, tem_telefone, tem_email) VALUES ('altana', 101, true, true), ('altana', 102, false, false), ('tout', 900, false, false)`);
     assert.deepEqual((await d.universo("altana")).sort(), ["101", "102"]);
@@ -406,7 +424,7 @@ describe("destino Pg da PII", { skip: !process.env.TEST_DATABASE_URL && "sem TES
     const l = pii.linhaPii("altana", "BR", PESSOA(), CHAVES);
     const exec = { id: crypto.randomUUID(), unidade: "altana", modo: "completa", iniciadoEm: new Date(), versaoJob: "abc1234" };
     await d.gravarLinhas("altana", [l]);
-    await d.gravarLinhas("altana", [{ ...l, origem_versao: 4 }]); // upsert
+    await d.gravarLinhas("altana", [{ ...l, origem_versao: 4 }]); // substitui a linha
     await d.registrarOk(exec, pii.contagensPiiVazias());
     const est = await d.estado("altana");
     assert.deepEqual(est.get("101"), { versao: 4, keyId: "p1" });
