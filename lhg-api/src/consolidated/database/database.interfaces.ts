@@ -1,6 +1,7 @@
 /**
  * Interfaces para conexões multi-tenant com bancos de dados das unidades
  */
+import { TENANTS } from '../../tenant/tenant.registry';
 
 export type UnitKey =
   | 'lush_ipiranga'
@@ -36,6 +37,16 @@ export interface UnitQueryResult<T = any> {
   error?: string;
 }
 
+/**
+ * Categorias de suíte: SEMPRE as do tenant registry (fonte única). Antes havia
+ * uma cópia aqui e ela divergiu (Lush Lapa sem as SUBLIME até 10/2026).
+ */
+function idsDoRegistry(slug: UnitKey): number[] {
+  const t = TENANTS[slug];
+  if (!t) throw new Error(`consolidado: unidade ${slug} fora do tenant registry`);
+  return t.suiteCategoryIds;
+}
+
 // Configuração das categorias de suítes por unidade
 export interface UnitSuiteConfig {
   categoryIds: number[];
@@ -52,7 +63,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Lush Ipiranga',
     envVar: 'DATABASE_URL_LOCAL_IPIRANGA',
     suiteConfig: {
-      categoryIds: [10, 11, 12, 15, 16, 17, 18, 19, 24],
+      categoryIds: idsDoRegistry('lush_ipiranga'),
       categoryNames: [
         'LUSH',
         'LUSH POP',
@@ -75,7 +86,7 @@ export const UNIT_CONFIGS: Record<
       // aqui — o consolidado ignorava as 4 suítes E toda a receita delas (232
       // locações / R$ 233.984 nos 12 meses até set/2026, e crescendo: 95 locações
       // só em setembro). O backend POR UNIDADE sempre usou as 8 categorias.
-      categoryIds: [7, 8, 9, 10, 11, 12, 13, 14],
+      categoryIds: idsDoRegistry('lush_lapa'),
       categoryNames: [
         'LUSH',
         'LUSH HIDRO',
@@ -93,7 +104,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Tout',
     envVar: 'DATABASE_URL_LOCAL_TOUT',
     suiteConfig: {
-      categoryIds: [6, 7, 8, 9, 10, 12],
+      categoryIds: idsDoRegistry('tout'),
       categoryNames: ['A', 'HIDRO', 'RELAX', 'SUBLIME', 'CLUB', 'GLAM'],
       totalSuites: 55,
     },
@@ -102,7 +113,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Andar de Cima',
     envVar: 'DATABASE_URL_LOCAL_ANDAR_DE_CIMA',
     suiteConfig: {
-      categoryIds: [2, 3, 4, 5, 6, 7, 12],
+      categoryIds: idsDoRegistry('andar_de_cima'),
       categoryNames: [
         'POP',
         'POP COPAN',
@@ -119,7 +130,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Liv',
     envVar: 'DATABASE_URL_LOCAL_LIV',
     suiteConfig: {
-      categoryIds: [1, 2, 3, 4, 5, 7, 8, 9, 10, 11],
+      categoryIds: idsDoRegistry('liv'),
       categoryNames: [
         'HIDRO + SAUNA',
         'HIDRO SEXY',
@@ -139,7 +150,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Altana',
     envVar: 'DATABASE_URL_LOCAL_ALTANA',
     suiteConfig: {
-      categoryIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      categoryIds: idsDoRegistry('altana'),
       categoryNames: [
         'PANORAMICA 1',
         'PANORAMICA 2',
@@ -153,6 +164,7 @@ export const UNIT_CONFIGS: Record<
         'MASTER',
         'ESPECIAL',
         'TEMATICA',
+        'ALT',
       ],
       totalSuites: 63,
     },
@@ -161,7 +173,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Garavelo',
     envVar: 'DATABASE_URL_LOCAL_GETAN_GARAVELO',
     suiteConfig: {
-      categoryIds: [1, 2, 3, 4, 5, 6],
+      categoryIds: idsDoRegistry('getan_garavelo'),
       categoryNames: [
         'LUXO',
         'GETE',
@@ -182,7 +194,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Parque Oeste',
     envVar: 'DATABASE_URL_LOCAL_GETAN_PQ_OESTE',
     suiteConfig: {
-      categoryIds: [2, 5, 6],
+      categoryIds: idsDoRegistry('getan_pq_oeste'),
       categoryNames: ['LUXO', 'GETE', 'SUPER LUXO'],
       // 44 desde 23/08/2026: os apês 45 e 46 (LUXO) foram excluídos no AUTOMO.
       // Só o CONSOLIDADO usa este número fixo — a visão por unidade conta as
@@ -194,7 +206,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Independência',
     envVar: 'DATABASE_URL_LOCAL_GETAN_INDEPENDENCIA',
     suiteConfig: {
-      categoryIds: [1, 2, 4, 5],
+      categoryIds: idsDoRegistry('getan_independencia'),
       categoryNames: [
         'LUXO ESPECIAL',
         'LUXO',
@@ -208,7 +220,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Novo Mundo',
     envVar: 'DATABASE_URL_LOCAL_GETAN_NOVO_MUNDO',
     suiteConfig: {
-      categoryIds: [2, 3, 5],
+      categoryIds: idsDoRegistry('getan_novo_mundo'),
       categoryNames: ['LUXO', 'SUPER LUXO', 'MASTER GETE'],
       totalSuites: 53,
     },
@@ -217,7 +229,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Vera Cruz',
     envVar: 'DATABASE_URL_LOCAL_GETAN_VERA_CRUZ',
     suiteConfig: {
-      categoryIds: [1, 2, 3, 5, 6, 7],
+      categoryIds: idsDoRegistry('getan_vera_cruz'),
       categoryNames: [
         'MASTER POLE',
         'LUXO',
@@ -233,7 +245,7 @@ export const UNIT_CONFIGS: Record<
     name: 'Getan Grid',
     envVar: 'DATABASE_URL_LOCAL_GETAN_GRID',
     suiteConfig: {
-      categoryIds: [1, 2, 3],
+      categoryIds: idsDoRegistry('getan_grid'),
       categoryNames: ['GRID', 'LUXO', 'SUPER LUXO'],
       totalSuites: 47,
     },
