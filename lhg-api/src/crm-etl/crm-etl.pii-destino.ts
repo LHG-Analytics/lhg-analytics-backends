@@ -121,21 +121,24 @@ export class DestinoPiiPg implements DestinoPii {
     if (!linhas.length) return;
     const cols = COLUNAS.map(([n]) => n);
     const tipos = COLUNAS.map(([n, t]) => `${n} ${t}`).join(', ');
-    const set = cols
-      .filter((n) => n !== 'unidade' && n !== 'id_cliente')
-      .map((n) => `${n} = EXCLUDED.${n}`)
-      .concat('atualizado_em = now()');
-    const sql =
+    // SUBSTITUIÇÃO por lote (delete + insert na mesma transação), não upsert:
+    // ON CONFLICT … EXCLUDED exige SELECT nas colunas, e o crm_etl_lhg não lê
+    // os cifrados nem os hashes (de propósito; só unidade, id_cliente,
+    // origem_versao e key_id). O DELETE só filtra por colunas que ele lê.
+    const apaga = `DELETE FROM ${this.t('clientes_pii')} WHERE unidade = $1 AND id_cliente = ANY($2::bigint[])`;
+    const insere =
       `INSERT INTO ${this.t('clientes_pii')} (${cols.join(', ')}) ` +
-      `SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos}) ` +
-      `ON CONFLICT (unidade, id_cliente) DO UPDATE SET ${set.join(', ')}`;
+      `SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos})`;
     const cli = await this.pool.connect();
     try {
       await cli.query('BEGIN');
       const trava = await cli.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok', [`crm_pii:${unidade}`]);
       if (!trava.rows[0]?.ok) throw new Error('crm_pii: outra gravação da unidade em andamento');
       for (let i = 0; i < linhas.length; i += LOTE_SQL) {
-        await cli.query(sql, [JSON.stringify(linhas.slice(i, i + LOTE_SQL))]);
+        const bloco = linhas.slice(i, i + LOTE_SQL);
+        if (bloco.some((l) => l.unidade !== unidade)) throw new Error('crm_pii: linha de outra unidade no lote');
+        await cli.query(apaga, [unidade, bloco.map((l) => l.id_cliente)]);
+        await cli.query(insere, [JSON.stringify(bloco)]);
       }
       await cli.query('COMMIT');
     } catch (e) {
