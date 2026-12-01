@@ -18,6 +18,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as moment from 'moment-timezone';
 import Redis from 'ioredis';
 import {
@@ -50,6 +51,14 @@ const PERIOD_TTL: Record<CachePeriodEnum, number> = {
   [CachePeriodEnum.YEAR_TO_DATE]: 86400,
   [CachePeriodEnum.CUSTOM]: 21600,
 };
+
+/**
+ * Período que ainda NÃO acabou (fim no futuro) vence no máximo esta folga
+ * depois do fim. Ex.: "mês atual" gravado às 00h do dia 30 (01/11–30/11, fim
+ * 01/12 05:59:59) não pode sobreviver ao fim do dia comercial com o número
+ * parcial: vence às 06:04:59 e o próximo pedido recalcula o mês fechado.
+ */
+export const FOLGA_FIM_PERIODO_S = 5 * 60;
 
 /** Envelope guardado no Redis (metadados + payload); a expiração é o TTL do Redis. */
 interface CacheEnvelope {
@@ -95,6 +104,10 @@ export class KpiCacheService implements OnModuleInit, OnModuleDestroy {
   private redisReady = false;
   private redisErrorLogged = false;
   private readonly ns = resolveNamespace();
+  /** Dentro de recalcular(): getOrCalculate NÃO lê o cache (o warmup recalcula de verdade). */
+  private readonly forcar = new AsyncLocalStorage<true>();
+  /** Relógio (injetável nos testes). */
+  agora: () => number = () => Date.now();
 
   onModuleInit(): void {
     const url = (process.env.REDIS_URL || '').trim();
@@ -219,7 +232,7 @@ export class KpiCacheService implements OnModuleInit, OnModuleDestroy {
     ttlSecondsOverride?: number,
   ): Promise<void> {
     const key = this.buildCacheKey(unit, service, period, customDates);
-    const ttl = ttlSecondsOverride ?? this.getTTL(period, customDates);
+    const ttl = this.limitarAoFim(ttlSecondsOverride ?? this.getTTL(period, customDates), customDates);
     const periodLabel = period === CachePeriodEnum.CUSTOM ? 'custom' : period;
 
     if (this.useRedis()) {
@@ -260,8 +273,10 @@ export class KpiCacheService implements OnModuleInit, OnModuleDestroy {
     customDates?: DateRange,
   ): Promise<CacheResult<T>> {
     const key = this.buildCacheKey(unit, service, period, customDates);
-    const cached = await this.get<T>(unit, service, period, customDates);
-    if (cached) return { data: cached, fromCache: true, cacheKey: key };
+    if (!this.forcar.getStore()) {
+      const cached = await this.get<T>(unit, service, period, customDates);
+      if (cached) return { data: cached, fromCache: true, cacheKey: key };
+    }
 
     const startTime = Date.now();
     const data = await calculateFn();
@@ -270,6 +285,25 @@ export class KpiCacheService implements OnModuleInit, OnModuleDestroy {
 
     await this.set(unit, service, period, data, customDates);
     return { data, fromCache: false, calculationTime, cacheKey: key };
+  }
+
+  /**
+   * Roda `fn` recalculando tudo: os getOrCalculate chamados dentro dela (em
+   * qualquer serviço, inclusive em paralelo) ignoram o que está no cache e
+   * regravam o valor novo. Usado pelo warmup: antes ele lia a própria chave e só
+   * renovava o prazo do número velho (ex.: novembro/2026 parcial servido no dia
+   * 01/12 inteiro, Lapa 1.698 × 1.778 no banco).
+   */
+  recalcular<T>(fn: () => Promise<T>): Promise<T> {
+    return this.forcar.run(true, fn);
+  }
+
+  /** Período ainda aberto (fim no futuro): o TTL não passa do fim + FOLGA_FIM_PERIODO_S. */
+  limitarAoFim(ttl: number, customDates?: DateRange): number {
+    if (!customDates?.end) return ttl;
+    const restante = Math.ceil((new Date(customDates.end).getTime() - this.agora()) / 1000);
+    if (restante < 0) return ttl; // período fechado: TTL normal
+    return Math.max(60, Math.min(ttl, restante + FOLGA_FIM_PERIODO_S));
   }
 
   /** TTL dinâmico para CUSTOM conforme o tamanho do range (mesma regra atual) */
