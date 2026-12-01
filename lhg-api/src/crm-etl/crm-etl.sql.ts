@@ -166,3 +166,27 @@ LEFT JOIN precolocacao pl ON pl.id = pc.id_precolocacao
 LEFT JOIN tabelaprecolocacao tp ON tp.id = pl.id_tabeladelocacao
 WHERE pc.id_locacaoapartamento = ANY($1::int[])
 ORDER BY pc.id_locacaoapartamento, pc.inicio, pc.id`;
+
+/**
+ * PII (raw.clientes_pii): versão da pessoa de cada cliente $1 — barato, para
+ * pular quem não mudou. pessoa.versao sobe a cada edição no Automo (não há
+ * data de alteração).
+ */
+export const SQL_PII_VERSOES = `
+SELECT cl.id::text AS id_cliente, pp.id_pessoa::text AS id_pessoa, p.versao
+FROM cliente cl
+LEFT JOIN pessoapapel pp ON pp.id = cl.id
+LEFT JOIN pessoa p ON p.id = pp.id_pessoa
+WHERE cl.id = ANY($1::int[])`;
+
+/**
+ * PII: identidade dos clientes $1, SÓ em memória (vira cifrado/HMAC). Nunca lê
+ * observação, RG, endereço/CEP nem data de nascimento.
+ */
+export const SQL_PII_DADOS = `
+SELECT cl.id::text AS id_cliente, pp.id_pessoa::text AS id_pessoa, p.versao,
+       p.nome, p.identificador AS doc, p.celular, p.telefone1, p.telefone2, p.email
+FROM cliente cl
+LEFT JOIN pessoapapel pp ON pp.id = cl.id
+LEFT JOIN pessoa p ON p.id = pp.id_pessoa
+WHERE cl.id = ANY($1::int[])`;
