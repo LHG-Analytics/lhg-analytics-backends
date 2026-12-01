@@ -240,3 +240,16 @@ CREATE TABLE raw.etl_runs (
 
 CREATE INDEX ON raw.etl_runs (unidade, status, ate DESC);
 ```
+
+## Identidade cifrada: `raw.clientes_pii` (contrato v1, 01/12/2026)
+
+Contrato: `contrato-raw-clientes-pii-v1` (CRM × Analytics). Tabelas criadas pela M1 do CRM (`raw.clientes_pii`, `raw.pii_runs`); sem elas, a PII não roda (aviso no log, nada gravado).
+
+- **Liga com** `CRM_PII_KEYS` (`keyId:base64(32 bytes)`; a 1ª cifra) **e** `CRM_PII_UNIDADES` (explícito; 1ª carga só `altana`). Sem uma delas, só a PII fica desligada; o ETL das estadias segue igual.
+- **Quando:** na janela da madrugada, depois das estadias de todas as unidades, uma vez por noite por unidade.
+- **Universo:** os clientes da unidade em `raw.clientes`.
+- **Modos (`raw.pii_runs.modo`):** `completa` na 1ª vez; `semanal` a cada 7 dias (regrava tudo); `incremental` nas outras noites (lê só `pessoa.versao` e regrava quem é novo, mudou de versão ou está com outra chave AES).
+- **Cifra:** AES-256-GCM, iv aleatório de 12 bytes, `base64(iv ‖ cifrado ‖ tag16)`, AAD `unidade|id_cliente|campo` (`nome`, `doc`, `tel`, `email`).
+- **Hashes:** HMAC-SHA256 hex com a chave do `doc_hash` e prefixo `TEL:` (E.164) / `EMAIL:`; `tel_hashes_outros` = os outros telefones válidos (até 2), só hash.
+- **Nunca:** observação, RG, endereço/CEP, data de nascimento, clientes em `raw.lgpd_exclusoes` (por cliente ou por `doc_hash`). Log e `pii_runs` só com contagens e o código do erro.
+- Código: `lhg-api/src/crm-etl/crm-etl.pii.ts` (normalização/cifra), `crm-etl.pii-destino.ts`; testes e vetores fictícios do contrato em `test/lhg-api-crm-pii.test.mjs`.

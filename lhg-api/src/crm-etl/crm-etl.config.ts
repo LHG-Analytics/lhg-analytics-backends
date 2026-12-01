@@ -15,7 +15,12 @@
  *   CRM_ETL_DB_CA            certificado raiz do Supabase (prod-ca-2021.crt), em PEM — com "\n"
  *                            no lugar das quebras de linha, ou em base64. Com ele, a conexão com o
  *                            CRM VERIFICA o certificado do servidor; sem ele, só criptografa.
+ *   CRM_PII_KEYS             "keyId:base64(32 bytes)" — AES-256-GCM da identidade (raw.clientes_pii);
+ *                            sem ela, SÓ a PII fica desligada (o ETL das estadias segue igual)
+ *   CRM_PII_UNIDADES         slugs em que a PII roda, explícito (ex.: altana); sem ele, PII desligada
  */
+import { lerChavePii } from './crm-etl.pii';
+
 export const UNIDADES_LHG = ['lush_ipiranga', 'lush_lapa', 'tout', 'andar_de_cima', 'liv', 'altana'] as const;
 
 export const CRM_MIN_SEGREDO = 32;
@@ -37,6 +42,10 @@ export interface CrmEtlConfig {
   reprocessarDias: number;
   /** Certificado raiz (PEM) para verificar o servidor do CRM; null = só criptografa. */
   ca: string | null;
+  /** Identidade cifrada (raw.clientes_pii): chave AES e unidades; null = PII desligada. */
+  pii: { chave: { id: string; chave: Buffer }; unidades: string[] } | null;
+  /** Por que a PII está desligada (sem valores). */
+  piiMotivo: string | null;
 }
 
 /** PEM a partir da env: aceita "\n" (literal) no lugar das quebras de linha ou o arquivo em base64. */
@@ -83,6 +92,18 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
   // Certificado informado mas ilegível: não liga sem verificar (falha fechada).
   else if (ca === 'invalida') motivo = 'CRM_ETL_DB_CA inválida (PEM com \\n ou base64)';
 
+  const chavePii = lerChavePii(env.CRM_PII_KEYS);
+  const unidadesPii = (env.CRM_PII_UNIDADES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let piiMotivo: string | null = null;
+  if (motivo) piiMotivo = 'ETL desligado';
+  else if (chavePii === null) piiMotivo = 'sem CRM_PII_KEYS';
+  else if (chavePii === 'invalida') piiMotivo = 'CRM_PII_KEYS inválida (keyId:base64 de 32 bytes)';
+  else if (!unidadesPii.length) piiMotivo = 'sem CRM_PII_UNIDADES';
+  else if (unidadesPii.some((u) => !unidades.includes(u))) piiMotivo = 'CRM_PII_UNIDADES fora de CRM_ETL_UNIDADES';
+
   return {
     ativo: motivo === null,
     motivo,
@@ -94,6 +115,8 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
     janela: [ji, jf],
     reprocessarDias,
     ca: ca === 'invalida' ? null : ca,
+    pii: piiMotivo === null && chavePii && chavePii !== 'invalida' ? { chave: chavePii, unidades: unidadesPii } : null,
+    piiMotivo,
   };
 }
 
