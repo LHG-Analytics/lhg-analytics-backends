@@ -252,7 +252,9 @@ export const TENANTS: Record<string, TenantConfig> = {
     unitEnum: 'ALTANA',
     displayName: 'Altana',
     databaseUrlEnv: 'DATABASE_URL_LOCAL_ALTANA',
-    suiteCategoryIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    // 14 = ALT (8 suítes): incluída em 12/2026 por decisão do Danilo (KPIs, consolidado,
+    // Painel TV, ETL do CRM e NPS). 13 = GERENCIA fica de fora (operacional).
+    suiteCategoryIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14],
     governance: {
       camareirasCargoIds: [6, 7],
       supervisorCargoId: 3,
