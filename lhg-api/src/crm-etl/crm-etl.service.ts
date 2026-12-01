@@ -39,6 +39,21 @@ import {
   unidadeCrm,
 } from './crm-etl.transformar';
 import { Genero, SQL_DICIONARIO_NOMES, montarDicionario } from './crm-etl.genero';
+import {
+  contagensPiiVazias,
+  excluido,
+  LinhaPessoaPii,
+  linhaPii,
+  modoPii,
+  RawClientePii,
+} from './crm-etl.pii';
+import { DestinoPii, DestinoPiiPg, ExecucaoPii } from './crm-etl.pii-destino';
+import { SQL_PII_DADOS, SQL_PII_VERSOES } from './crm-etl.sql';
+
+/** Token opcional (testes): destino falso da PII. */
+export const CRM_PII_DESTINO = 'CRM_PII_DESTINO';
+/** Clientes por consulta ao Automo na passada de PII. */
+export const CRM_PII_LOTE_LEITURA = 5000;
 
 const FMT = 'YYYY-MM-DDTHH:mm:ss.SSS';
 /** Tokens opcionais (testes): destino falso e configuração explícita. */
@@ -64,6 +79,11 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private incrementalFeito = new Map<string, string>();
   private capacidades = new Map<string, { tem_ordem: boolean; pode_tabela: boolean; pode_pacotes: boolean }>();
   private dicionarios = new Map<string, { em: number; dic: ReadonlyMap<string, Genero> }>();
+  private destinoPii: DestinoPii | null = null;
+  /** Unidade → dia (São Paulo) da última passada de PII ok. */
+  private piiFeito = new Map<string, string>();
+  /** M1 ausente: avisa uma vez por dia, sem falhar. */
+  private piiSemTabelaAvisado: string | null = null;
 
   /** Relógio (ms); trocado nos testes. */
   relogio: () => number = Date.now;
@@ -72,9 +92,11 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly pools: TenantPoolService,
     @Optional() @Inject(CRM_ETL_DESTINO) destino?: DestinoCrm,
     @Optional() @Inject(CRM_ETL_CONFIG) config?: CrmEtlConfig,
+    @Optional() @Inject(CRM_PII_DESTINO) destinoPii?: DestinoPii,
   ) {
     this.config = config ?? lerConfigCrmEtl();
     if (destino) this.destino = destino;
+    if (destinoPii) this.destinoPii = destinoPii;
   }
 
   onApplicationBootstrap() {
@@ -88,6 +110,15 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         `janela=${this.config.janela.join('-')}h chave=${this.config.chave!.id} ` +
         `tls=${this.config.ca ? 'certificado verificado' : 'só criptografia (sem CRM_ETL_DB_CA)'}`,
     );
+    if (this.config.pii) {
+      this.destinoPii ??= new DestinoPiiPg(this.config.urlDestino, this.config.schema, this.config.ca);
+      this.logger.log(
+        `crm_pii: ATIVO unidades=${this.config.pii.unidades.join(',')} chave=${this.config.pii.chave.id} ` +
+          `hash=${this.config.chave!.id}`,
+      );
+    } else {
+      this.logger.log(`crm_pii: desligado (${this.config.piiMotivo})`);
+    }
     this.timer = setInterval(() => void this.ciclo(), CRM_ETL_INTERVALO_MS);
     this.timer.unref();
   }
@@ -95,6 +126,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   async onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
     await this.destino?.fechar().catch(() => undefined);
+    await this.destinoPii?.fechar().catch(() => undefined);
   }
 
   /** Um ciclo do agendador. */
@@ -109,6 +141,19 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           await this.processarUnidade(slug, agoraMs);
         } catch {
           // já registrado em executar(); segue para a próxima unidade
+        }
+      }
+      // PII depois das estadias de TODAS as unidades (não disputa com elas), uma vez por noite.
+      if (this.config.pii && this.destinoPii) {
+        const diaSp = moment.tz(agoraMs, 'America/Sao_Paulo').format('YYYY-MM-DD');
+        for (const slug of this.config.pii.unidades) {
+          if (this.piiFeito.get(slug) === diaSp) continue;
+          if (!dentroDaJanela(moment.tz(this.relogio(), 'America/Sao_Paulo').hours(), this.config.janela)) break;
+          try {
+            if (await this.processarPii(slug, agoraMs)) this.piiFeito.set(slug, diaSp);
+          } catch {
+            // já registrado em processarPii(); tenta de novo no próximo ciclo
+          }
         }
       }
     } finally {
@@ -200,6 +245,108 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       const codigo = `${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`;
       this.logger.error(`crm_etl.erro unidade=${slug} modo=${modo} desde=${desde} ate=${ate} erro=${codigo}`);
       await this.destino!.registrarErro(exec, codigo).catch(() => undefined);
+      throw e;
+    }
+  }
+
+  /**
+   * Passada de PII da unidade (raw.clientes_pii): universo = raw.clientes da
+   * unidade. 'completa' na 1ª vez, 'semanal' a cada 7 dias (regrava tudo) e
+   * 'incremental' nas outras noites (só quem é novo, mudou de pessoa.versao ou
+   * está com outra chave AES). Exclusões LGPD nunca são enviadas. Log e
+   * raw.pii_runs só com contagens. Retorna false se as tabelas da M1 ainda não
+   * existem (nada é gravado).
+   */
+  async processarPii(slug: string, agoraMs: number): Promise<boolean> {
+    const pii = this.config.pii!;
+    const destino = this.destinoPii!;
+    if (!(await destino.pronto())) {
+      const dia = moment.tz(agoraMs, 'America/Sao_Paulo').format('YYYY-MM-DD');
+      if (this.piiSemTabelaAvisado !== dia) {
+        this.logger.warn('crm_pii: raw.clientes_pii/raw.pii_runs ainda não existem (M1 do CRM); PII não roda');
+        this.piiSemTabelaAvisado = dia;
+      }
+      return false;
+    }
+    const un = unidadeCrm(slug);
+    const exec: ExecucaoPii = {
+      id: crypto.randomUUID(),
+      unidade: slug,
+      modo: modoPii(await destino.ultimaCompletaOk(slug), agoraMs),
+      iniciadoEm: new Date(),
+      versaoJob: (process.env.RENDER_GIT_COMMIT ?? '').slice(0, 7) || null,
+    };
+    const t0 = Date.now();
+    try {
+      const [universo, estado, exclusoes] = await Promise.all([
+        destino.universo(slug),
+        destino.estado(slug),
+        destino.exclusoes(slug),
+      ]);
+      const cont = contagensPiiVazias();
+      const lotes: number[][] = [];
+      for (let i = 0; i < universo.length; i += CRM_PII_LOTE_LEITURA)
+        lotes.push(universo.slice(i, i + CRM_PII_LOTE_LEITURA).map(Number));
+
+      // Grava lote a lote (memória baixa; o upsert é idempotente): se cair no
+      // meio, a próxima tentativa refaz e só a linha ok do pii_runs fecha a passada.
+      for (const ids of lotes) {
+        const linhas: RawClientePii[] = [];
+        let alvo = ids;
+        if (exec.modo === 'incremental') {
+          // Só a versão (barato); a identidade é lida só de quem mudou.
+          const versoes = await this.pools.queryWithParams<{ id_cliente: string; id_pessoa: string | null; versao: number | null }>(
+            slug,
+            SQL_PII_VERSOES,
+            [ids],
+          );
+          alvo = [];
+          for (const v of versoes) {
+            const atual = estado.get(v.id_cliente);
+            const versao = v.versao == null ? null : Number(v.versao);
+            if (!v.id_pessoa) cont.sem_pessoa++;
+            else if (atual && atual.versao === versao && atual.keyId === pii.chave.id) cont.sem_mudanca++;
+            else alvo.push(Number(v.id_cliente));
+          }
+          if (!alvo.length) continue;
+        }
+        const pessoas = await this.pools.queryWithParams<LinhaPessoaPii>(slug, SQL_PII_DADOS, [alvo]);
+        for (const p of pessoas) {
+          if (!p.id_pessoa) {
+            cont.sem_pessoa++;
+            continue;
+          }
+          if (excluido(p, un.pais, exclusoes, this.config.chave!.segredo)) {
+            cont.excluidos_lgpd++;
+            continue;
+          }
+          const l = linhaPii(slug, un.pais, { ...p, versao: p.versao == null ? null : Number(p.versao) }, {
+            aes: pii.chave,
+            hmac: this.config.chave!,
+          });
+          linhas.push(l);
+          cont.pii_linhas++;
+          if (l.doc_enc) cont.com_doc++;
+          if (l.tel_enc) cont.com_tel++;
+          if (l.email_enc) cont.com_email++;
+        }
+        await destino.gravarLinhas(slug, linhas);
+      }
+      await destino.registrarOk(exec, cont);
+      this.logger.log(
+        `crm_pii.ok unidade=${slug} modo=${exec.modo} universo=${universo.length} ` +
+          Object.entries(cont)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(' ') +
+          ` ms=${Date.now() - t0}`,
+      );
+      return true;
+    } catch (e) {
+      // Só a classe/código do erro: a mensagem do driver pode citar valores.
+      const err = e as { code?: string; name?: string };
+      const codigo = `${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`;
+      this.logger.error(`crm_pii.erro unidade=${slug} modo=${exec.modo} erro=${codigo}`);
+      await destino.registrarErro(exec, codigo).catch(() => undefined);
       throw e;
     }
   }
