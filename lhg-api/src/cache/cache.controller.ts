@@ -167,7 +167,13 @@ export class CacheController {
             // o warmup serve a requisição do dashboard.
             const { start, end } = datasDoServico(this.dateUtils, svc.name, p.inicio, p.fim);
             if (!start || !end) throw new Error(`datas inválidas ${p.inicio}–${p.fim}`);
-            const data = await this.withRetry(() => svc.run(tenant, start, end), key);
+            // recalcular(): o serviço NÃO lê a própria chave do cache (senão o
+            // warmup só renovaria o prazo de um número velho, ex.: mês fechado
+            // gravado ainda incompleto).
+            const data = await this.withRetry(
+              () => this.cacheService.recalcular(() => svc.run(tenant, start, end)),
+              key,
+            );
             await this.cacheService.set(
               tenant.slug,
               svc.name,
