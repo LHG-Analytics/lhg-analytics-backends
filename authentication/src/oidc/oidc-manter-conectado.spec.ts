@@ -67,12 +67,12 @@ describe('"Manter conectado" (sessão SSO)', () => {
       expect(s.transient).toBeUndefined();
     });
 
-    it('login desmarcado (transient) não ganha a marca, nem herda de antes', () => {
+    it('login desmarcado não ganha a marca, nem herda de antes, e NÃO fica transient (cookie persistente)', () => {
       const s = new SessaoFalsa();
       s.lembrar = true;
       s.loginAccount({ accountId: 'a', transient: true });
       expect(s.lembrar).toBeUndefined();
-      expect(s.transient).toBe(true);
+      expect(s.transient).toBeUndefined();
     });
   });
 
@@ -103,7 +103,21 @@ describe('"Manter conectado" (sessão SSO)', () => {
     await s2.save(60);
     expect(gravados[0]).toMatchObject({ accountId: 'a', lembrar: true });
     expect(gravados[0]).not.toHaveProperty('transient');
-    expect(gravados[1]).toMatchObject({ accountId: 'b', transient: true });
+    expect(gravados[1]).toMatchObject({ accountId: 'b' });
+    expect(gravados[1]).not.toHaveProperty('transient');
     expect(gravados[1]).not.toHaveProperty('lembrar');
+  });
+
+  it('sessão antiga gravada como transient é lida como persistente', async () => {
+    const Provider = await loadOidcProvider();
+    const p = new Provider('https://exemplo.invalid/auth/oidc', {});
+    marcarManterConectado(p);
+    const antiga = new p.Session({
+      uid: 'u3',
+      accountId: 'c',
+      transient: true,
+    });
+    expect(antiga.transient).toBeUndefined();
+    expect(antiga.accountId).toBe('c');
   });
 });
