@@ -465,7 +465,7 @@ describe('1d-D2: login central', () => {
     expect(cookiesSso.every((c) => /;\s*expires=/i.test(c))).toBe(true);
   });
 
-  it('(Manter conectado) DESMARCADO (padrão): sessão de navegador, 24 h sem uso', async () => {
+  it('(Manter conectado) DESMARCADO (padrão): 24 h sem uso, cookie PERSISTENTE (não some ao fechar o navegador)', async () => {
     await db.oidcPayload.deleteMany({
       where: { type: 'Session', accountId: pessoas.ida.publicId },
     });
@@ -475,13 +475,14 @@ describe('1d-D2: login central', () => {
     );
     const payload = sessao.payload as Record<string, unknown>;
     expect(payload.lembrar).toBeUndefined();
-    expect(payload.transient).toBe(true);
+    expect(payload.transient).toBeUndefined();
     const resto = (sessao.expiresAt!.getTime() - Date.now()) / 1000;
     expect(resto).toBeLessThanOrEqual(INATIVIDADE_MAX);
     expect(cookiesSso.length).toBeGreaterThan(0);
-    expect(cookiesSso.some((c) => /;\s*(expires|max-age)=/i.test(c))).toBe(
-      false,
-    );
+    expect(cookiesSso.every((c) => /;\s*expires=/i.test(c))).toBe(true);
+    // A validade do cookie acompanha a da sessão (24 h), não os 30 dias.
+    const exp = Date.parse(/;\s*expires=([^;]+)/i.exec(cookiesSso[0])![1]);
+    expect((exp - Date.now()) / 1000).toBeLessThanOrEqual(INATIVIDADE_MAX + 5);
   });
 
   it('9. refresh rotativo; depois de revogar a flag do sistema → invalid_grant, grant revogado e auditoria', async () => {
