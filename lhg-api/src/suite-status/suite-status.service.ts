@@ -1,0 +1,315 @@
+/**
+ * Coletor do mosaico de suítes (Fase 5 do CRM): a cada 30 s lê o estado de
+ * cada suíte nas réplicas do Automo e grava SÓ as mudanças no Supabase do CRM
+ * (ops.suite_status, ops.suite_evento, ops.estadia_em_curso e a batida de
+ * vida em ops.suite_coleta).
+ *
+ * - DESLIGADO por padrão (SUITE_STATUS_LIGADO=true liga; ver a config).
+ * - Uma consulta por unidade por leitura, num pool PRÓPRIO de 1 conexão por
+ *   réplica, com statement_timeout de 5 s: não disputa (nem espera) o pool
+ *   dos KPIs, e uma unidade lenta ou fora não atrasa as outras.
+ * - Se a leitura anterior de uma unidade ainda não terminou, pula a rodada.
+ * - Log só com unidade, contagens e a CLASSE do erro — nenhum dado pessoal.
+ */
+import {
+  Injectable,
+  Logger,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
+} from '@nestjs/common';
+import { Pool } from 'pg';
+import { unidadeCrm } from '../crm-etl/crm-etl.transformar';
+import {
+  ehFalhaDeConexao,
+  UnidadeIndisponivelError,
+} from '../database/tenant-pool.service';
+import { getTenant } from '../tenant/tenant.registry';
+import {
+  SUITE_STATUS_INTERVALO_MS,
+  SUITE_STATUS_TIMEOUT_MS,
+  SuiteStatusConfig,
+  lerConfigSuiteStatus,
+} from './suite-status.config';
+import { DestinoSuites, DestinoSuitesPg } from './suite-status.destino';
+import {
+  EstadoUnidade,
+  Leitura,
+  RegistroColeta,
+  classeDoErro,
+  pendentesLocacao,
+  planejar,
+} from './suite-status.regras';
+import {
+  ParametrosLeitura,
+  SQL_TEM_ORDEM,
+  sqlLeitura,
+} from './suite-status.sql';
+
+/** Lê UMA vez a réplica da unidade (os testes trocam). */
+export type Leitor = (
+  slug: string,
+  sql: string
+) => Promise<Record<string, unknown>>;
+
+export interface ResultadoUnidade {
+  unidade: string;
+  ok: boolean;
+  pulou?: boolean;
+  erro?: string;
+  status?: number;
+  eventos?: number;
+  emCurso?: number;
+}
+
+@Injectable()
+export class SuiteStatusService
+  implements OnApplicationBootstrap, OnModuleDestroy
+{
+  private readonly logger = new Logger(SuiteStatusService.name);
+  config: SuiteStatusConfig = lerConfigSuiteStatus();
+  destino: DestinoSuites | null = null;
+  leitor: Leitor = (slug, sql) => this.lerReplica(slug, sql);
+  agora: () => Date = () => new Date();
+
+  private estados = new Map<string, EstadoUnidade>();
+  private temOrdem = new Map<string, boolean>();
+  private rodando = new Set<string>();
+  private ultimaOk = new Map<string, string>();
+  private falhando = new Set<string>();
+  private pools = new Map<string, Pool>();
+  private timer: NodeJS.Timeout | null = null;
+
+  onApplicationBootstrap() {
+    if (!this.config.ativo) {
+      this.logger.log(
+        `suite_status: coletor DESLIGADO (${this.config.motivo})`
+      );
+      return;
+    }
+    this.destino ??= new DestinoSuitesPg(
+      this.config.urlDestino,
+      this.config.schema,
+      this.config.ca
+    );
+    this.logger.log(
+      `suite_status: coletor ATIVO a cada ${SUITE_STATUS_INTERVALO_MS / 1000}s, schema=${this.config.schema}, unidades=${this.config.unidades.join(',')}`
+    );
+    this.timer = setInterval(
+      () => void this.rodada(),
+      SUITE_STATUS_INTERVALO_MS
+    );
+    this.timer.unref();
+  }
+
+  async onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+    for (const p of this.pools.values()) await p.end().catch(() => undefined);
+    this.pools.clear();
+    await this.destino?.fechar().catch(() => undefined);
+  }
+
+  /** Uma rodada: todas as unidades em paralelo e isoladas. */
+  async rodada(): Promise<ResultadoUnidade[]> {
+    const r = await Promise.allSettled(
+      this.config.unidades.map(u => this.coletar(u))
+    );
+    return r.map((x, i) =>
+      x.status === 'fulfilled'
+        ? x.value
+        : {
+            unidade: this.config.unidades[i],
+            ok: false,
+            erro: classeDoErro(x.reason),
+          }
+    );
+  }
+
+  async coletar(unidade: string): Promise<ResultadoUnidade> {
+    if (this.rodando.has(unidade)) return { unidade, ok: true, pulou: true };
+    this.rodando.add(unidade);
+    try {
+      return await this.coletarUma(unidade);
+    } finally {
+      this.rodando.delete(unidade);
+    }
+  }
+
+  private async coletarUma(unidade: string): Promise<ResultadoUnidade> {
+    const destino = this.destino!;
+    const tenant = getTenant(unidade);
+    if (!tenant)
+      return { unidade, ok: false, erro: 'unidade fora do registry' };
+    const agoraIso = this.agora().toISOString();
+
+    // Sem o estado gravado, não dá para saber o que mudou: carrega antes de ler.
+    let anterior = this.estados.get(unidade);
+    if (!anterior) {
+      try {
+        anterior = await destino.carregar(unidade);
+        this.estados.set(unidade, anterior);
+      } catch (e) {
+        return this.falhou(unidade, 'destino', e);
+      }
+    }
+
+    let leitura: Leitura;
+    try {
+      let temOrdem = this.temOrdem.get(unidade);
+      if (temOrdem === undefined) {
+        temOrdem = !!(await this.leitor(unidade, SQL_TEM_ORDEM)).tem_ordem;
+        this.temOrdem.set(unidade, temOrdem);
+      }
+      const p: ParametrosLeitura = {
+        categorias: tenant.suiteCategoryIds,
+        marca: anterior.marca,
+        pendentes: anterior.pendentes,
+        pendentesLocacao: pendentesLocacao(anterior),
+        temOrdem,
+      };
+      leitura = normalizarLeitura(await this.leitor(unidade, sqlLeitura(p)));
+    } catch (e) {
+      const coleta: RegistroColeta = {
+        unidade,
+        ultima_leitura_em: agoraIso,
+        ultima_ok_em: null,
+        ok: false,
+        erro: classeDoErro(e),
+        replay_em: null,
+        wal_em_dia: null,
+        atraso_s: null,
+        suites: null,
+      };
+      await destino.gravarColeta(coleta).catch(() => undefined);
+      return this.falhou(unidade, 'réplica', e);
+    }
+
+    const plano = planejar(
+      unidade,
+      unidadeCrm(unidade).fuso,
+      anterior,
+      leitura,
+      agoraIso
+    );
+    const coleta: RegistroColeta = {
+      unidade,
+      ultima_leitura_em: agoraIso,
+      ultima_ok_em: agoraIso,
+      ok: true,
+      erro: null,
+      replay_em: leitura.replay_em,
+      wal_em_dia: leitura.wal_em_dia,
+      atraso_s: leitura.atraso_s,
+      suites: leitura.abertos.length,
+    };
+    try {
+      await destino.gravar(unidade, plano, coleta);
+    } catch (e) {
+      return this.falhou(unidade, 'destino', e);
+    }
+    // Só avança o que está em memória depois de gravado.
+    this.estados.set(unidade, plano.novoEstado);
+    this.ultimaOk.set(unidade, agoraIso);
+    if (this.falhando.delete(unidade))
+      this.logger.log(`suite_status.normalizou unidade=${unidade}`);
+    return {
+      unidade,
+      ok: true,
+      status: plano.status.length,
+      eventos: plano.eventos.length,
+      emCurso: plano.emCurso.length,
+    };
+  }
+
+  /** Loga só na TRANSIÇÃO para falha (não a cada 30 s). */
+  private falhou(
+    unidade: string,
+    onde: 'réplica' | 'destino',
+    e: unknown
+  ): ResultadoUnidade {
+    const erro = classeDoErro(e);
+    if (!this.falhando.has(unidade)) {
+      this.falhando.add(unidade);
+      this.logger.warn(
+        `suite_status.erro unidade=${unidade} em=${onde} erro=${erro}`
+      );
+    }
+    return { unidade, ok: false, erro };
+  }
+
+  /** Pool próprio por réplica: 1 conexão, statement_timeout de 5 s. */
+  private async lerReplica(
+    slug: string,
+    sql: string
+  ): Promise<Record<string, unknown>> {
+    let pool = this.pools.get(slug);
+    if (!pool) {
+      const t = getTenant(slug);
+      const url = t ? process.env[t.databaseUrlEnv] : undefined;
+      if (!url) throw new Error(`suite_status: sem URL da réplica de ${slug}`);
+      pool = new Pool({
+        connectionString: url,
+        max: 1,
+        idleTimeoutMillis: 120_000,
+        connectionTimeoutMillis: 5_000,
+        statement_timeout: SUITE_STATUS_TIMEOUT_MS,
+        query_timeout: SUITE_STATUS_TIMEOUT_MS + 2_000,
+        application_name: 'lhg-suite-status',
+      });
+      pool.on('error', () => undefined);
+      this.pools.set(slug, pool);
+    }
+    try {
+      const r = await pool.query(sql);
+      return (r.rows[0] ?? {}) as Record<string, unknown>;
+    } catch (e) {
+      throw ehFalhaDeConexao(e) ? new UnidadeIndisponivelError(slug, e) : e;
+    }
+  }
+}
+
+const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+
+/** O driver devolve json já parseado; garante números e listas. */
+export function normalizarLeitura(r: Record<string, unknown>): Leitura {
+  const lista = (v: unknown) =>
+    (Array.isArray(v)
+      ? v
+      : typeof v === 'string'
+        ? JSON.parse(v)
+        : []) as Record<string, unknown>[];
+  return {
+    em_recuperacao: (r.em_recuperacao as boolean | null) ?? null,
+    wal_em_dia: (r.wal_em_dia as boolean | null) ?? null,
+    replay_em: (r.replay_em as string | null) ?? null,
+    atraso_s: num(r.atraso_s),
+    abertos: lista(r.abertos).map(linhaHistorico),
+    eventos: lista(r.eventos).map(linhaHistorico),
+    em_curso: lista(r.em_curso).map(x => ({
+      id_locacao: Number(x.id_locacao),
+      id_estadia: num(x.id_estadia),
+      id_apartamento: Number(x.id_apartamento),
+      id_cliente: num(x.id_cliente),
+      inicio: String(x.inicio),
+    })),
+    fechadas: lista(r.fechadas).map(x => ({
+      id_locacao: Number(x.id_locacao),
+      tipo_fim: String(x.tipo_fim),
+      fim: (x.fim as string | null) ?? null,
+    })),
+  };
+}
+
+function linhaHistorico(x: Record<string, unknown>) {
+  return {
+    id_apartamento: Number(x.id_apartamento),
+    suite: String(x.suite),
+    categoria_id: Number(x.categoria_id),
+    categoria: String(x.categoria),
+    id_historico: Number(x.id_historico),
+    id_apartamentostate: Number(x.id_apartamentostate),
+    estado: String(x.estado),
+    inicio: String(x.inicio),
+    fim: (x.fim as string | null) ?? null,
+    id_estadia: num(x.id_estadia),
+  };
+}

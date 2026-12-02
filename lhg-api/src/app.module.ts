@@ -19,6 +19,7 @@ import { PainelModule } from './painel/painel.module';
 import { ReplicaModule } from './replica/replica.module';
 import { NpsModule } from './nps/nps.module';
 import { CrmEtlModule } from './crm-etl/crm-etl.module';
+import { SuiteStatusModule } from './suite-status/suite-status.module';
 import { SessoesRevogadasService } from './auth/sessoes-revogadas.service';
 
 @Module({
@@ -40,6 +41,7 @@ import { SessoesRevogadasService } from './auth/sessoes-revogadas.service';
     NpsModule,
     // Job do CRM (Automo → raw do Supabase do CRM); sem rota, desligado sem env.
     CrmEtlModule,
+    SuiteStatusModule,
     RestaurantModule,
     GovernanceModule,
     BookingsModule,
