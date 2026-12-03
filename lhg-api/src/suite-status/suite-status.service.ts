@@ -24,7 +24,10 @@ import {
   UnidadeIndisponivelError,
 } from '../database/tenant-pool.service';
 import { getTenant } from '../tenant/tenant.registry';
+import * as moment from 'moment-timezone';
 import {
+  RESERVAS_ANTES_MS,
+  RESERVAS_DEPOIS_MS,
   SUITE_STATUS_INTERVALO_MS,
   SUITE_STATUS_TIMEOUT_MS,
   SuiteStatusConfig,
@@ -37,6 +40,7 @@ import {
   RegistroColeta,
   classeDoErro,
   pendentesLocacao,
+  pendentesReserva,
   planejar,
 } from './suite-status.regras';
 import {
@@ -145,7 +149,7 @@ export class SuiteStatusService
     let anterior = this.estados.get(unidade);
     if (!anterior) {
       try {
-        anterior = await destino.carregar(unidade);
+        anterior = await destino.carregar(unidade, this.config.reservas);
         this.estados.set(unidade, anterior);
       } catch (e) {
         return this.falhou(unidade, 'destino', e);
@@ -165,6 +169,12 @@ export class SuiteStatusService
         pendentes: anterior.pendentes,
         pendentesLocacao: pendentesLocacao(anterior),
         temOrdem,
+        reservas: this.config.reservas
+          ? {
+              ...janelaReservas(this.agora(), unidadeCrm(unidade).fuso),
+              pendentes: pendentesReserva(anterior),
+            }
+          : null,
       };
       leitura = normalizarLeitura(await this.leitor(unidade, sqlLeitura(p)));
     } catch (e) {
@@ -198,7 +208,13 @@ export class SuiteStatusService
       erro: null,
       replay_em: leitura.replay_em,
       wal_em_dia: leitura.wal_em_dia,
-      atraso_s: leitura.atraso_s,
+      // Pelo relógio DESTE servidor: o relógio de algumas réplicas está
+      // adiantado (Ipiranga ~10 min), e now() da réplica inflava o atraso.
+      atraso_s: atrasoPeloReplay(
+        leitura.replay_em,
+        this.agora(),
+        leitura.atraso_s
+      ),
       suites: leitura.abertos.length,
     };
     try {
@@ -296,7 +312,55 @@ export function normalizarLeitura(r: Record<string, unknown>): Leitura {
       tipo_fim: String(x.tipo_fim),
       fim: (x.fim as string | null) ?? null,
     })),
+    // Só quando a consulta pediu reservas (a coluna existe).
+    ...('reservas' in r
+      ? {
+          reservas: lista(r.reservas).map(x => ({
+            id_reserva: Number(x.id_reserva),
+            versao: num(x.versao),
+            id_apartamento_reservado: num(x.id_apartamento_reservado),
+            categoria_id: num(x.categoria_id),
+            inicio_previsto: String(x.inicio_previsto),
+            fim_previsto: (x.fim_previsto as string | null) ?? null,
+            periodo: (x.periodo as string | null) ?? null,
+            origem: String(x.origem),
+            id_cliente: num(x.id_cliente),
+            id_reserva_externa: (x.id_reserva_externa as string | null) ?? null,
+            cancelada_em: (x.cancelada_em as string | null) ?? null,
+            no_show: x.no_show === true,
+            id_locacao: num(x.id_locacao),
+            criada_em: (x.criada_em as string | null) ?? null,
+          })),
+        }
+      : {}),
   };
+}
+
+const FMT_JANELA = 'YYYY-MM-DD HH:mm:ss';
+
+/** Janela das reservas (agora−12 h a agora+24 h) em hora LOCAL da unidade. */
+export function janelaReservas(
+  agora: Date,
+  fuso: string
+): { desde: string; ate: string } {
+  const local = moment(agora).tz(fuso);
+  return {
+    desde: local.clone().subtract(RESERVAS_ANTES_MS, 'ms').format(FMT_JANELA),
+    ate: local.clone().add(RESERVAS_DEPOIS_MS, 'ms').format(FMT_JANELA),
+  };
+}
+
+/** Atraso = agora (este servidor) − último replay (carimbo do primário). */
+export function atrasoPeloReplay(
+  replayEm: string | null,
+  agora: Date,
+  reserva: number | null
+): number | null {
+  if (!replayEm) return reserva;
+  const t = Date.parse(replayEm);
+  return Number.isFinite(t)
+    ? Math.max(0, Math.round((agora.getTime() - t) / 1000))
+    : reserva;
 }
 
 function linhaHistorico(x: Record<string, unknown>) {

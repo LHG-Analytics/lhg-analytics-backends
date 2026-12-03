@@ -55,6 +55,48 @@ export interface ParametrosLeitura {
   pendentesLocacao: readonly number[];
   /** col_locacaoapartamento_cliente tem a coluna ordem nesta unidade? */
   temOrdem: boolean;
+  /**
+   * Reservas (SUITE_STATUS_RESERVAS). Ausente/null = a consulta fica
+   * EXATAMENTE como antes (sem a coluna reservas).
+   */
+  reservas?: ParametrosReservas | null;
+}
+
+export interface ParametrosReservas {
+  /** Janela de entrada prevista, hora LOCAL da unidade ('AAAA-MM-DD HH:MM:SS'). */
+  desde: string;
+  ate: string;
+  /** Reservas acompanhadas na leitura anterior (pega a última versão se saírem da janela). */
+  pendentes: readonly number[];
+}
+
+const LOCAL = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+/**
+ * Reservas com entrada prevista na janela (e as já acompanhadas), nas
+ * categorias da unidade ou sem suíte. Só ids e horários: sem observação,
+ * justificativa nem dado pessoal. tipo_origem_reserva é o canal.
+ */
+function sqlReservas(r: ParametrosReservas, cats: string): string {
+  if (!LOCAL.test(r.desde) || !LOCAL.test(r.ate))
+    throw new Error('suite_status: janela de reservas inválida');
+  const pend = r.pendentes.length
+    ? ` OR r.id IN (${inteiros(r.pendentes, 'pendentesReserva')})`
+    : '';
+  return `(SELECT COALESCE(json_agg(v ORDER BY v.id_reserva), '[]'::json) FROM (
+     SELECT r.id AS id_reserva, r.versao, a.id AS id_apartamento_reservado, ca.id AS categoria_id,
+            to_char(r.datainicio, ${FMT}) AS inicio_previsto, to_char(r.encerramento_previsto, ${FMT}) AS fim_previsto,
+            left(r.periodocontratado, 40) AS periodo, left(COALESCE(o.tipo_origem, 'DESCONHECIDA'), 40) AS origem,
+            r.id_cliente, left(r.id_reservaexterna, 80) AS id_reserva_externa,
+            to_char(r.cancelada, ${FMT}) AS cancelada_em, COALESCE(r.no_show, false) AS no_show,
+            r.id_locacaoapartamento AS id_locacao, to_char(r.dataatendimento, ${FMT}) AS criada_em
+     FROM reserva r
+     LEFT JOIN apartamento a ON a.id = r.id_apartamentoreserva
+     LEFT JOIN categoriaapartamento ca ON ca.id = a.id_categoriaapartamento
+     LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
+     WHERE r.datainicio IS NOT NULL
+       AND (a.id IS NULL OR ca.id IN (${cats}))
+       AND ((r.datainicio >= '${r.desde}'::timestamp AND r.datainicio < '${r.ate}'::timestamp)${pend})) v)`;
 }
 
 export function sqlLeitura(p: ParametrosLeitura): string {
@@ -126,5 +168,5 @@ SELECT
      LEFT JOIN raiz r ON r.loc = ab.id_apartamentostate
      LEFT JOIN tit t ON t.loc = ab.id_apartamentostate
      WHERE ab.estado IN (${loc})) w) AS em_curso,
-  ${fechadas} AS fechadas`;
+  ${fechadas} AS fechadas${p.reservas ? `,\n  ${sqlReservas(p.reservas, cats)} AS reservas` : ''}`;
 }
