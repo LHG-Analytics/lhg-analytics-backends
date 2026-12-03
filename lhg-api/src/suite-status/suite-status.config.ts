@@ -8,7 +8,9 @@
  *
  *   SUITE_STATUS_LIGADO        true = coleta a cada 30 s; qualquer outro valor = parado
  *   SUITE_STATUS_SCHEMA        schema de destino no Supabase do CRM (padrão ops)
- *   SUITE_STATUS_DATABASE_URL  opcional: role próprio no CRM; sem ela, CRM_ETL_DATABASE_URL
+ *   SUITE_STATUS_DATABASE_URL  role próprio no CRM (crm_coletor); sem ela, CRM_ETL_DATABASE_URL
+ *   SUITE_STATUS_UNIDADES      opcional: lista (vírgula) das unidades coletadas, subconjunto
+ *                              das 6 LHG; ausente = as 6. Unidade fora da lista = não liga.
  */
 import { UNIDADES_LHG, lerCa } from '../crm-etl/crm-etl.config';
 
@@ -39,6 +41,13 @@ export function lerConfigSuiteStatus(
     (env.CRM_ETL_DATABASE_URL ?? '').trim();
   const schema = (env.SUITE_STATUS_SCHEMA ?? 'ops').trim();
   const ca = lerCa(env.CRM_ETL_DB_CA);
+  const listaUnidades = (env.SUITE_STATUS_UNIDADES ?? '')
+    .split(',')
+    .map(x => x.trim())
+    .filter(Boolean);
+  const unidades = listaUnidades.length
+    ? [...new Set(listaUnidades)]
+    : [...UNIDADES_LHG];
 
   let motivo: string | null = null;
   if (env.SUITE_STATUS_LIGADO !== 'true')
@@ -46,6 +55,8 @@ export function lerConfigSuiteStatus(
   else if (!urlDestino)
     motivo = 'sem CRM_ETL_DATABASE_URL (nem SUITE_STATUS_DATABASE_URL)';
   else if (!SCHEMA.test(schema)) motivo = 'SUITE_STATUS_SCHEMA inválido';
+  else if (unidades.some(x => !(UNIDADES_LHG as readonly string[]).includes(x)))
+    motivo = 'SUITE_STATUS_UNIDADES com unidade fora das 6 LHG';
   // Certificado informado mas ilegível: não liga sem verificar (falha fechada).
   else if (ca === 'invalida')
     motivo = 'CRM_ETL_DB_CA inválida (PEM com \\n ou base64)';
@@ -56,6 +67,6 @@ export function lerConfigSuiteStatus(
     urlDestino,
     schema,
     ca: ca === 'invalida' ? null : ca,
-    unidades: [...UNIDADES_LHG],
+    unidades,
   };
 }

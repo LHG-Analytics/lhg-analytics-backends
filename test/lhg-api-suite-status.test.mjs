@@ -63,6 +63,17 @@ describe("config", () => {
     });
     assert.equal(p.urlDestino, "postgres://coletor/y");
   });
+  test("SUITE_STATUS_UNIDADES restringe as unidades; fora das 6 LHG não liga", () => {
+    const base = { SUITE_STATUS_LIGADO: "true", SUITE_STATUS_DATABASE_URL: "postgres://coletor/y" };
+    const uma = lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: " lush_lapa " });
+    assert.equal(uma.ativo, true);
+    assert.deepEqual(uma.unidades, ["lush_lapa"]);
+    assert.deepEqual(lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "lush_lapa,tout,lush_lapa" }).unidades, ["lush_lapa", "tout"]);
+    assert.equal(lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "" }).unidades.length, 6);
+    const ruim = lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "lush_lapa,getan_grid" });
+    assert.equal(ruim.ativo, false);
+    assert.match(ruim.motivo, /fora das 6 LHG/);
+  });
   test("schema inválido ou certificado ilegível não liga (falha fechada)", () => {
     const base = { SUITE_STATUS_LIGADO: "true", CRM_ETL_DATABASE_URL: "postgres://x/y" };
     assert.equal(lerConfigSuiteStatus({ ...base, SUITE_STATUS_SCHEMA: 'ops"; drop' }).ativo, false);
