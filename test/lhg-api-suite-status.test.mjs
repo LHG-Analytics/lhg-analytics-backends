@@ -348,3 +348,119 @@ describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATAB
     await c.end();
   });
 });
+
+// ── Reservas do dia (SUITE_STATUS_RESERVAS) ─────────────────────────────────
+describe("reservas", () => {
+  const { janelaReservas, atrasoPeloReplay } = require("../lhg-api/dist/suite-status/suite-status.service.js");
+  const base = { categorias: [6, 7], marca: 5, pendentes: [], pendentesLocacao: [], temOrdem: false };
+  const res = (o = {}) => ({
+    id_reserva: 900, versao: 1, id_apartamento_reservado: 1, categoria_id: 6,
+    inicio_previsto: "2026-12-02T15:00:00.000", fim_previsto: "2026-12-02T18:00:00.000",
+    periodo: "3 HORAS", origem: "RESERVA_API", id_cliente: 42, id_reserva_externa: "X1",
+    cancelada_em: null, no_show: false, id_locacao: null, criada_em: "2026-12-02T14:20:00.000", ...o,
+  });
+
+  test("desligado por padrão; a consulta fica IGUAL à de antes", () => {
+    assert.equal(lerConfigSuiteStatus({ SUITE_STATUS_LIGADO: "true", CRM_ETL_DATABASE_URL: "x" }).reservas, false);
+    assert.equal(lerConfigSuiteStatus({ SUITE_STATUS_RESERVAS: "true" }).reservas, true);
+    assert.equal(sqlLeitura(base), sqlLeitura({ ...base, reservas: null }));
+    assert.doesNotMatch(sqlLeitura(base), /reserva/);
+  });
+
+  test("ligado: janela local, pendentes por id, sem texto livre nem dado pessoal", () => {
+    const s = sqlLeitura({ ...base, reservas: { desde: "2026-12-02 05:00:00", ate: "2026-12-03 17:00:00", pendentes: [7, 8] } });
+    assert.match(s, /r\.datainicio >= '2026-12-02 05:00:00'::timestamp AND r\.datainicio < '2026-12-03 17:00:00'::timestamp\) OR r\.id IN \(7,8\)/);
+    assert.match(s, /AS reservas$/);
+    assert.doesNotMatch(s, /observacao|justificativa|pessoa|nome/);
+    assert.throws(() => sqlLeitura({ ...base, reservas: { desde: "2026-12-02'; drop", ate: "x", pendentes: [] } }), /janela/);
+    assert.throws(() => sqlLeitura({ ...base, reservas: { desde: "2026-12-02 05:00:00", ate: "2026-12-03 17:00:00", pendentes: ["1 OR 1=1"] } }), /não inteiro/);
+  });
+
+  test("janela no fuso da unidade (LIV −05:00) e atraso pelo relógio deste servidor", () => {
+    const agora = new Date("2026-12-02T17:00:00Z");
+    assert.deepEqual(janelaReservas(agora, SP), { desde: "2026-12-02 02:00:00", ate: "2026-12-03 14:00:00" });
+    assert.deepEqual(janelaReservas(agora, "America/Guayaquil"), { desde: "2026-12-02 00:00:00", ate: "2026-12-03 12:00:00" });
+    assert.equal(atrasoPeloReplay("2026-12-02T16:59:50Z", agora, 608), 10);
+    assert.equal(atrasoPeloReplay(null, agora, 608), 608);
+  });
+
+  test("grava a nova, ignora a igual, regrava a que mudou (cancelamento, entrada)", () => {
+    const AG = "2026-12-02T17:00:00.000Z";
+    const p1 = regras.planejarReservas("tout", SP, new Map(), [res()], AG);
+    assert.equal(p1.reservas.length, 1);
+    assert.equal(p1.reservas[0].inicio_previsto, "2026-12-02T15:00:00.000-03:00");
+    assert.equal(regras.planejarReservas("tout", SP, p1.novo, [res()], AG).reservas.length, 0);
+    const canc = regras.planejarReservas("tout", SP, p1.novo, [res({ versao: 2, cancelada_em: "2026-12-02T16:10:00.000" })], AG);
+    assert.equal(canc.reservas[0].cancelada_em, "2026-12-02T16:10:00.000-03:00");
+    const entrou = regras.planejarReservas("tout", SP, canc.novo, [res({ versao: 3, cancelada_em: "2026-12-02T16:10:00.000", id_locacao: 777 })], AG);
+    assert.equal(entrou.reservas[0].id_locacao, 777);
+  });
+
+  test("a que sai da janela tem a última versão gravada e deixa de ser acompanhada", () => {
+    const AG = "2026-12-02T17:00:00.000Z";
+    const p1 = regras.planejarReservas("tout", SP, new Map(), [res()], AG);
+    // Remarcada para depois de amanhã (fora de agora+24 h): grava a mudança e sai das pendentes.
+    const p2 = regras.planejarReservas("tout", SP, p1.novo, [res({ versao: 2, inicio_previsto: "2026-12-05T15:00:00.000" })], AG);
+    assert.equal(p2.reservas.length, 1);
+    assert.equal(p2.novo.size, 0);
+  });
+
+  test("serviço: flag desligada não lê nem grava reservas; ligada grava só mudanças", async () => {
+    const montar = (ligado) => {
+      const s = new SuiteStatusService();
+      s.config = { ...s.config, ativo: true, reservas: ligado, unidades: ["tout"] };
+      const d = new DestinoSuitesMemoria();
+      s.destino = d;
+      s.agora = () => new Date("2026-12-02T17:00:00Z");
+      const sqls = [];
+      s.leitor = async (slug, sql) => {
+        if (sql === SQL_TEM_ORDEM) return { tem_ordem: true };
+        sqls.push(sql);
+        return { ...leitura({ abertos: [linha({})] }), ...(sql.includes("AS reservas") ? { reservas: [res()] } : {}) };
+      };
+      return { s, d, sqls };
+    };
+    const off = montar(false);
+    await off.s.rodada();
+    assert.equal(off.d.reservas.size, 0);
+    assert.doesNotMatch(off.sqls[0], /reserva/);
+    const on = montar(true);
+    const r1 = await on.s.rodada();
+    assert.equal(on.d.reservas.get("tout:900").origem, "RESERVA_API");
+    assert.equal(r1[0].ok, true);
+    const antes = on.d.gravacoes;
+    await on.s.rodada();
+    assert.equal(on.d.gravacoes, antes + 1); // só a coleta (batida de vida); a reserva igual não é regravada
+    assert.equal(on.d.reservas.size, 1);
+  });
+});
+
+describe("destino Pg: reserva_do_dia", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  test("grava, regrava a mudança e recarrega (só com a flag)", async () => {
+    const pg = require("pg");
+    const { ddlOps, DestinoSuitesPg } = require("../lhg-api/dist/suite-status/suite-status.destino.js");
+    const schema = `ops_res_${Math.random().toString(16).slice(2, 10)}`;
+    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(ddlOps(schema));
+    const d = new DestinoSuitesPg(process.env.TEST_DATABASE_URL, schema);
+    const agora = new Date();
+    const local = (ms) => new Date(agora.getTime() + ms - 3 * 3600_000).toISOString().replace("Z", "").replace("T", "T");
+    const linhaRes = { id_reserva: 900, versao: 1, id_apartamento_reservado: 1, categoria_id: 6, inicio_previsto: local(3600_000), fim_previsto: local(4 * 3600_000), periodo: "3 HORAS", origem: "RESERVA_API", id_cliente: 42, id_reserva_externa: "X1", cancelada_em: null, no_show: false, id_locacao: null, criada_em: local(-600_000) };
+    const coleta = { unidade: "tout", ultima_leitura_em: agora.toISOString(), ultima_ok_em: agora.toISOString(), ok: true, erro: null, replay_em: null, wal_em_dia: true, atraso_s: 0, suites: 0 };
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), leitura({ reservas: [linhaRes] }), agora.toISOString());
+    await d.gravar("tout", p1, coleta);
+    const e = await d.carregar("tout", true);
+    assert.equal(e.reservas.get(900).origem, "RESERVA_API");
+    assert.equal((await d.carregar("tout", false)).reservas.size, 0);
+    // Recarregada (UTC) x leitura (fuso): sem mudança, nada a regravar.
+    assert.equal(regras.planejar("tout", SP, e, leitura({ reservas: [linhaRes] }), agora.toISOString()).reservas.length, 0);
+    const p2 = regras.planejar("tout", SP, e, leitura({ reservas: [{ ...linhaRes, versao: 2, id_locacao: 777 }] }), agora.toISOString());
+    await d.gravar("tout", p2, coleta);
+    const r = await c.query(`SELECT id_locacao::int, versao FROM ${schema}.reserva_do_dia`);
+    assert.deepEqual([r.rows.length, r.rows[0].id_locacao, r.rows[0].versao], [1, 777, 2]);
+    await d.fechar();
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  });
+});

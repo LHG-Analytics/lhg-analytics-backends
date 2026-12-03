@@ -15,13 +15,14 @@ import {
   RegistroColeta,
   RegistroEmCurso,
   RegistroEvento,
+  RegistroReserva,
   RegistroStatus,
   estadoVazio,
 } from './suite-status.regras';
 
 export interface DestinoSuites {
   /** O que já está gravado da unidade (para não regravar tudo depois de um restart). */
-  carregar(unidade: string): Promise<EstadoUnidade>;
+  carregar(unidade: string, comReservas?: boolean): Promise<EstadoUnidade>;
   gravar(unidade: string, plano: Plano, coleta: RegistroColeta): Promise<void>;
   /** Só a linha de coleta (leitura da réplica falhou). */
   gravarColeta(coleta: RegistroColeta): Promise<void>;
@@ -64,6 +65,24 @@ const COLS_EM_CURSO = {
   inicio: 'timestamptz',
   fim: 'timestamptz',
   tipo_fim: 'text',
+};
+const COLS_RESERVA = {
+  unidade: 'text',
+  id_reserva: 'bigint',
+  id_apartamento_reservado: 'integer',
+  categoria_id: 'integer',
+  inicio_previsto: 'timestamptz',
+  fim_previsto: 'timestamptz',
+  periodo: 'text',
+  origem: 'text',
+  id_cliente: 'bigint',
+  id_reserva_externa: 'text',
+  cancelada_em: 'timestamptz',
+  no_show: 'boolean',
+  id_locacao: 'bigint',
+  criada_em: 'timestamptz',
+  versao: 'integer',
+  visto_em: 'timestamptz',
 };
 const COLS_COLETA = {
   unidade: 'text',
@@ -121,7 +140,7 @@ export class DestinoSuitesPg implements DestinoSuites {
     return `"${this.schema}"."${nome}"`;
   }
 
-  async carregar(unidade: string): Promise<EstadoUnidade> {
+  async carregar(unidade: string, comReservas = false): Promise<EstadoUnidade> {
     const e = estadoVazio();
     const st = await this.pool.query(
       `SELECT unidade, id_apartamento, suite, categoria_id, categoria, estado,
@@ -160,6 +179,23 @@ export class DestinoSuitesPg implements DestinoSuites {
         tipo_fim: null,
       };
       e.emCurso.set(reg.id_locacao, reg);
+    }
+    // Só com SUITE_STATUS_RESERVAS: com a flag desligada a tabela nem é tocada.
+    if (comReservas) {
+      const utc = (c: string) =>
+        `to_char(${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+      const rs = await this.pool.query(
+        `SELECT unidade, id_reserva, id_apartamento_reservado, categoria_id, ${utc('inicio_previsto')}, ${utc('fim_previsto')},
+                periodo, origem, id_cliente, id_reserva_externa, ${utc('cancelada_em')}, no_show, id_locacao,
+                ${utc('criada_em')}, versao, ${utc('visto_em')}
+         FROM ${this.t('reserva_do_dia')}
+         WHERE unidade = $1 AND inicio_previsto >= now() - interval '12 hours' AND inicio_previsto < now() + interval '24 hours'`,
+        [unidade]
+      );
+      for (const r of rs.rows) {
+        const reg = normalizarReserva(r);
+        e.reservas.set(reg.id_reserva, reg);
+      }
     }
     return e;
   }
@@ -215,6 +251,17 @@ export class DestinoSuitesPg implements DestinoSuites {
           [JSON.stringify(plano.emCurso)]
         );
       }
+      if (plano.reservas.length) {
+        await cli.query(
+          sqlUpsert(
+            this.t('reserva_do_dia'),
+            COLS_RESERVA,
+            ['unidade', 'id_reserva'],
+            ['gravado_em = now()']
+          ),
+          [JSON.stringify(plano.reservas)]
+        );
+      }
       await this.upsertColeta(cli, coleta);
       await cli.query('COMMIT');
     } catch (e) {
@@ -265,17 +312,41 @@ function normalizarStatus(r: Record<string, unknown>): RegistroStatus {
   };
 }
 
+function normalizarReserva(r: Record<string, unknown>): RegistroReserva {
+  const n = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+  const t = (v: unknown) => (v === null || v === undefined ? null : String(v));
+  return {
+    unidade: String(r.unidade),
+    id_reserva: Number(r.id_reserva),
+    id_apartamento_reservado: n(r.id_apartamento_reservado),
+    categoria_id: n(r.categoria_id),
+    inicio_previsto: String(r.inicio_previsto),
+    fim_previsto: t(r.fim_previsto),
+    periodo: t(r.periodo),
+    origem: String(r.origem),
+    id_cliente: n(r.id_cliente),
+    id_reserva_externa: t(r.id_reserva_externa),
+    cancelada_em: t(r.cancelada_em),
+    no_show: r.no_show === true,
+    id_locacao: n(r.id_locacao),
+    criada_em: t(r.criada_em),
+    versao: n(r.versao),
+    visto_em: String(r.visto_em),
+  };
+}
+
 // ── Memória (testes) ─────────────────────────────────────────────────────────
 export class DestinoSuitesMemoria implements DestinoSuites {
   status = new Map<string, RegistroStatus>();
   eventos = new Map<string, RegistroEvento>();
   emCurso = new Map<string, RegistroEmCurso>();
+  reservas = new Map<string, RegistroReserva>();
   coleta = new Map<string, RegistroColeta>();
   gravacoes = 0;
   /** Os testes ligam para simular o CRM fora. */
   falhar = false;
 
-  async carregar(unidade: string): Promise<EstadoUnidade> {
+  async carregar(unidade: string, comReservas = false): Promise<EstadoUnidade> {
     if (this.falhar) throw new Error('destino fora');
     const e = estadoVazio();
     for (const s of this.status.values())
@@ -288,6 +359,9 @@ export class DestinoSuitesMemoria implements DestinoSuites {
     for (const c of this.emCurso.values())
       if (c.unidade === unidade && c.fim === null)
         e.emCurso.set(c.id_locacao, { ...c });
+    if (comReservas)
+      for (const r of this.reservas.values())
+        if (r.unidade === unidade) e.reservas.set(r.id_reserva, { ...r });
     return e;
   }
 
@@ -305,6 +379,8 @@ export class DestinoSuitesMemoria implements DestinoSuites {
       this.eventos.set(`${unidade}:${ev.id_historico}:${ev.inicio}`, { ...ev });
     for (const c of plano.emCurso)
       this.emCurso.set(`${unidade}:${c.id_locacao}`, { ...c });
+    for (const r of plano.reservas)
+      this.reservas.set(`${unidade}:${r.id_reserva}`, { ...r });
     await this.gravarColeta(coleta);
   }
 
@@ -348,6 +424,14 @@ CREATE TABLE IF NOT EXISTS ${s}.estadia_em_curso (
   id_cliente bigint, inicio timestamptz NOT NULL, fim timestamptz, tipo_fim text,
   gravado_em timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (unidade, id_locacao)
+);
+CREATE TABLE IF NOT EXISTS ${s}.reserva_do_dia (
+  unidade text NOT NULL, id_reserva bigint NOT NULL, id_apartamento_reservado integer, categoria_id integer,
+  inicio_previsto timestamptz NOT NULL, fim_previsto timestamptz, periodo text, origem text NOT NULL,
+  id_cliente bigint, id_reserva_externa text, cancelada_em timestamptz, no_show boolean NOT NULL DEFAULT false,
+  id_locacao bigint, criada_em timestamptz, versao integer, visto_em timestamptz NOT NULL,
+  gravado_em timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (unidade, id_reserva)
 );
 CREATE TABLE IF NOT EXISTS ${s}.suite_coleta (
   unidade text PRIMARY KEY, ultima_leitura_em timestamptz NOT NULL, ultima_ok_em timestamptz,
