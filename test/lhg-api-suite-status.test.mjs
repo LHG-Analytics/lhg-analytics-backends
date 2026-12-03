@@ -1,0 +1,350 @@
+// Coletor do mosaico de suítes (lhg-api → ops do Supabase do CRM): config
+// desligada por padrão, consulta com ids validados, regras de mudança (status,
+// eventos do histórico, estadias em curso), fuso por unidade e isolamento de
+// falhas. Réplica e destino FALSOS. Rodar depois do build: node --test test/
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(new URL("../lhg-api/package.json", import.meta.url));
+require("reflect-metadata");
+const { lerConfigSuiteStatus } = require("../lhg-api/dist/suite-status/suite-status.config.js");
+const { sqlLeitura, SQL_TEM_ORDEM } = require("../lhg-api/dist/suite-status/suite-status.sql.js");
+const regras = require("../lhg-api/dist/suite-status/suite-status.regras.js");
+const { DestinoSuitesMemoria, sqlUpsert } = require("../lhg-api/dist/suite-status/suite-status.destino.js");
+const { SuiteStatusService } = require("../lhg-api/dist/suite-status/suite-status.service.js");
+
+const SP = "America/Sao_Paulo";
+const AGORA = "2026-12-02T17:00:00.000Z";
+
+const linha = (o) => ({
+  id_apartamento: 1,
+  suite: "101",
+  categoria_id: 6,
+  categoria: "A",
+  id_historico: 10,
+  id_apartamentostate: 500,
+  estado: "LIVRE",
+  inicio: "2026-12-02T10:00:00.000",
+  fim: null,
+  id_estadia: null,
+  ...o,
+});
+const leitura = (o = {}) => ({
+  em_recuperacao: true,
+  wal_em_dia: true,
+  replay_em: "2026-12-02T16:59:59Z",
+  atraso_s: 1,
+  abertos: [],
+  eventos: [],
+  em_curso: [],
+  fechadas: [],
+  ...o,
+});
+
+describe("config", () => {
+  test("desligado por padrão, mesmo com a URL do CRM", () => {
+    const c = lerConfigSuiteStatus({ CRM_ETL_DATABASE_URL: "postgres://x/y" });
+    assert.equal(c.ativo, false);
+    assert.match(c.motivo, /SUITE_STATUS_LIGADO/);
+  });
+  test("liga só com true + URL; schema ops; URL própria tem preferência", () => {
+    assert.equal(lerConfigSuiteStatus({ SUITE_STATUS_LIGADO: "1", CRM_ETL_DATABASE_URL: "postgres://x/y" }).ativo, false);
+    assert.equal(lerConfigSuiteStatus({ SUITE_STATUS_LIGADO: "true" }).ativo, false);
+    const c = lerConfigSuiteStatus({ SUITE_STATUS_LIGADO: "true", CRM_ETL_DATABASE_URL: "postgres://etl/y" });
+    assert.equal(c.ativo, true);
+    assert.equal(c.schema, "ops");
+    assert.equal(c.urlDestino, "postgres://etl/y");
+    assert.deepEqual(c.unidades, ["lush_ipiranga", "lush_lapa", "tout", "andar_de_cima", "liv", "altana"]);
+    const p = lerConfigSuiteStatus({
+      SUITE_STATUS_LIGADO: "true",
+      CRM_ETL_DATABASE_URL: "postgres://etl/y",
+      SUITE_STATUS_DATABASE_URL: "postgres://coletor/y",
+    });
+    assert.equal(p.urlDestino, "postgres://coletor/y");
+  });
+  test("SUITE_STATUS_UNIDADES restringe as unidades; fora das 6 LHG não liga", () => {
+    const base = { SUITE_STATUS_LIGADO: "true", SUITE_STATUS_DATABASE_URL: "postgres://coletor/y" };
+    const uma = lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: " lush_lapa " });
+    assert.equal(uma.ativo, true);
+    assert.deepEqual(uma.unidades, ["lush_lapa"]);
+    assert.deepEqual(lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "lush_lapa,tout,lush_lapa" }).unidades, ["lush_lapa", "tout"]);
+    assert.equal(lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "" }).unidades.length, 6);
+    const ruim = lerConfigSuiteStatus({ ...base, SUITE_STATUS_UNIDADES: "lush_lapa,getan_grid" });
+    assert.equal(ruim.ativo, false);
+    assert.match(ruim.motivo, /fora das 6 LHG/);
+  });
+  test("schema inválido ou certificado ilegível não liga (falha fechada)", () => {
+    const base = { SUITE_STATUS_LIGADO: "true", CRM_ETL_DATABASE_URL: "postgres://x/y" };
+    assert.equal(lerConfigSuiteStatus({ ...base, SUITE_STATUS_SCHEMA: 'ops"; drop' }).ativo, false);
+    assert.equal(lerConfigSuiteStatus({ ...base, CRM_ETL_DB_CA: "lixo" }).ativo, false);
+  });
+});
+
+describe("consulta", () => {
+  const p = { categorias: [6, 7], marca: null, pendentes: [], pendentesLocacao: [], temOrdem: false };
+  test("1ª vez: sem eventos do histórico (FALSE) nem fechadas; categorias no filtro", () => {
+    const s = sqlLeitura(p);
+    assert.match(s, /AND \(FALSE\)/);
+    assert.match(s, /ca\.id IN \(6,7\)/);
+    assert.match(s, /'\[\]'::json AS fechadas/);
+    assert.doesNotMatch(s, /x\.ordem/);
+  });
+  test("com marca, pendentes e locações em curso; ordem só onde existe", () => {
+    const s = sqlLeitura({ ...p, marca: 99, pendentes: [5, 6], pendentesLocacao: [700], temOrdem: true });
+    assert.match(s, /h\.id > 99 OR h\.id IN \(5,6\)/);
+    assert.match(s, /id_apartamentostate IN \(700\)/);
+    assert.match(s, /x\.ordem NULLS LAST/);
+  });
+  test("recusa valor que não seja inteiro (nada de texto no SQL)", () => {
+    assert.throws(() => sqlLeitura({ ...p, marca: "1; drop table x" }), /não inteiro/);
+    assert.throws(() => sqlLeitura({ ...p, marca: 1, pendentes: [1.5] }), /não inteiro/);
+    assert.throws(() => sqlLeitura({ ...p, categorias: [] }), /sem categorias/);
+  });
+  test("SQL de capacidade e upsert com chave do contrato", () => {
+    assert.match(SQL_TEM_ORDEM, /col_locacaoapartamento_cliente/);
+    const u = sqlUpsert('"ops"."suite_evento"', { unidade: "text", id_historico: "bigint", inicio: "timestamptz", fim: "timestamptz" }, ["unidade", "id_historico", "inicio"]);
+    assert.match(u, /ON CONFLICT \(unidade, id_historico, inicio\) DO UPDATE SET fim = EXCLUDED\.fim/);
+  });
+});
+
+describe("regras", () => {
+  test("1ª leitura: grava todas as suítes e os eventos começam pelos abertos", () => {
+    const l = leitura({ abertos: [linha({}), linha({ id_apartamento: 2, suite: "102", id_historico: 12 })] });
+    const p = regras.planejar("tout", SP, regras.estadoVazio(), l, AGORA);
+    assert.equal(p.status.length, 2);
+    assert.equal(p.eventos.length, 2);
+    assert.equal(p.novoEstado.marca, 12);
+    assert.deepEqual(p.novoEstado.pendentes, [10, 12]);
+    assert.equal(p.status[0].estado_desde, "2026-12-02T10:00:00.000-03:00");
+    assert.equal(p.status[0].visto_em, AGORA);
+  });
+
+  test("sem mudança: nada a gravar (nem visto_em)", () => {
+    const l = leitura({ abertos: [linha({})] });
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), l, AGORA);
+    const p2 = regras.planejar("tout", SP, p1.novoEstado, l, "2026-12-02T17:00:30.000Z");
+    assert.equal(p2.status.length, 0);
+    assert.equal(p2.eventos.length, 0);
+    assert.equal(p2.remover.length, 0);
+    assert.equal(p2.novoEstado.status.get(1).visto_em, AGORA);
+  });
+
+  test("transição: o evento novo entra, o anterior fecha, só a suíte que mudou é regravada", () => {
+    const l1 = leitura({ abertos: [linha({}), linha({ id_apartamento: 2, suite: "102", id_historico: 11 })] });
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), l1, AGORA);
+    // Entre as leituras: a suíte 101 passou por SUJO (fechado) e está em LIMPEZA (troca < 30 s não se perde).
+    const l2 = leitura({
+      abertos: [linha({ id_historico: 14, estado: "LIMPEZA", inicio: "2026-12-02T14:00:20.000" }), linha({ id_apartamento: 2, suite: "102", id_historico: 11 })],
+      eventos: [
+        linha({ id_historico: 10, fim: "2026-12-02T14:00:00.000" }),
+        linha({ id_historico: 11, id_apartamento: 2, suite: "102" }),
+        linha({ id_historico: 13, estado: "SUJO", inicio: "2026-12-02T14:00:00.000", fim: "2026-12-02T14:00:20.000" }),
+        linha({ id_historico: 14, estado: "LIMPEZA", inicio: "2026-12-02T14:00:20.000" }),
+      ],
+    });
+    const p2 = regras.planejar("tout", SP, p1.novoEstado, l2, "2026-12-02T17:01:00.000Z");
+    assert.deepEqual(p2.status.map((s) => [s.id_apartamento, s.estado]), [[1, "LIMPEZA"]]);
+    assert.deepEqual(p2.eventos.map((e) => [e.id_historico, e.fim !== null]), [[10, true], [13, true], [14, false]]);
+    assert.equal(p2.novoEstado.marca, 14);
+  });
+
+  test("suíte que saiu da lista é removida", () => {
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), leitura({ abertos: [linha({}), linha({ id_apartamento: 2, id_historico: 11 })] }), AGORA);
+    const p2 = regras.planejar("tout", SP, p1.novoEstado, leitura({ abertos: [linha({})] }), AGORA);
+    assert.deepEqual(p2.remover, [2]);
+  });
+
+  test("fuso por unidade: LIV no Equador (−05:00), demais em SP (−03:00)", () => {
+    const l = leitura({ abertos: [linha({})] });
+    assert.equal(regras.planejar("liv", "America/Guayaquil", regras.estadoVazio(), l, AGORA).status[0].estado_desde, "2026-12-02T10:00:00.000-05:00");
+    assert.equal(regras.planejar("lush_lapa", SP, regras.estadoVazio(), l, AGORA).status[0].estado_desde, "2026-12-02T10:00:00.000-03:00");
+  });
+
+  test("locação: id_locacao e id_estadia só em LOCADO/CONFERENCIA", () => {
+    const l = leitura({ abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700, id_estadia: 690 }), linha({ id_apartamento: 2, estado: "SUJO", id_apartamentostate: 701, id_estadia: 9 })] });
+    const p = regras.planejar("tout", SP, regras.estadoVazio(), l, AGORA);
+    assert.deepEqual([p.status[0].id_locacao, p.status[0].id_estadia], [700, 690]);
+    assert.deepEqual([p.status[1].id_locacao, p.status[1].id_estadia], [null, null]);
+  });
+
+  test("estadia em curso: abre, troca o titular, fecha (troca de suíte) e espera o fim", () => {
+    const ec = (o) => ({ id_locacao: 700, id_estadia: 700, id_apartamento: 1, id_cliente: null, inicio: "2026-12-02T13:00:00.000", ...o });
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), leitura({ em_curso: [ec({})] }), AGORA);
+    assert.equal(p1.emCurso.length, 1);
+    assert.equal(p1.emCurso[0].fim, null);
+    // Sem mudança: nada.
+    assert.equal(regras.planejar("tout", SP, p1.novoEstado, leitura({ em_curso: [ec({})] }), AGORA).emCurso.length, 0);
+    // Titular ligado depois.
+    const p2 = regras.planejar("tout", SP, p1.novoEstado, leitura({ em_curso: [ec({ id_cliente: 42 })] }), AGORA);
+    assert.deepEqual(p2.emCurso.map((x) => x.id_cliente), [42]);
+    assert.deepEqual(regras.pendentesLocacao(p2.novoEstado), [700]);
+    // Some dos abertos mas o Automo ainda não deu o fim: continua pendente, nada gravado.
+    const p3 = regras.planejar("tout", SP, p2.novoEstado, leitura({}), AGORA);
+    assert.equal(p3.emCurso.length, 0);
+    assert.deepEqual(regras.pendentesLocacao(p3.novoEstado), [700]);
+    // Troca de suíte: a antiga fecha TRANSFERIDA, a nova abre com a MESMA estadia e o mesmo titular.
+    const p4 = regras.planejar(
+      "tout",
+      SP,
+      p3.novoEstado,
+      leitura({
+        em_curso: [ec({ id_locacao: 705, id_apartamento: 2, id_cliente: 42, inicio: "2026-12-02T15:00:00.000" })],
+        fechadas: [{ id_locacao: 700, tipo_fim: "TRANSFERIDA", fim: "2026-12-02T15:00:00.000" }],
+      }),
+      AGORA,
+    );
+    const fechada = p4.emCurso.find((x) => x.id_locacao === 700);
+    const nova = p4.emCurso.find((x) => x.id_locacao === 705);
+    assert.deepEqual([fechada.tipo_fim, fechada.fim, fechada.id_cliente], ["TRANSFERIDA", "2026-12-02T15:00:00.000-03:00", 42]);
+    assert.deepEqual([nova.id_estadia, nova.id_cliente, nova.fim], [700, 42, null]);
+    assert.deepEqual(regras.pendentesLocacao(p4.novoEstado), [705]);
+  });
+
+  test("erro vira só a classe (sem mensagem, que pode ter host/usuário)", () => {
+    assert.equal(regras.classeDoErro({ code: "57014", message: "canceling statement due to statement timeout" }), "timeout");
+    assert.equal(regras.classeDoErro({ name: "UnidadeIndisponivelError", message: "host x" }), "UnidadeIndisponivelError");
+    assert.equal(regras.classeDoErro({ code: "42P01", message: 'relation "ops.x" does not exist' }), "pg_42P01");
+    assert.equal(regras.classeDoErro(new TypeError("senha=abc")), "TypeError");
+  });
+});
+
+describe("serviço", () => {
+  /** Réplica falsa: cenário por unidade; `null` = unidade fora. */
+  function montar(cenarios) {
+    const s = new SuiteStatusService();
+    s.config = { ...s.config, ativo: true, unidades: Object.keys(cenarios) };
+    const d = new DestinoSuitesMemoria();
+    s.destino = d;
+    let t = Date.parse(AGORA);
+    s.agora = () => new Date((t += 30_000));
+    s.leitor = async (slug, sql) => {
+      if (cenarios[slug] === null) throw Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:5432"), { name: "UnidadeIndisponivelError" });
+      if (sql === SQL_TEM_ORDEM) return { tem_ordem: true };
+      const c = cenarios[slug];
+      return { ...leitura(), abertos: c.abertos, eventos: c.eventos ?? [], em_curso: c.em_curso ?? [], fechadas: c.fechadas ?? [] };
+    };
+    return { s, d };
+  }
+
+  test("uma unidade fora não derruba as outras; coleta marca o erro e guarda o último ok", async () => {
+    const cen = { tout: { abertos: [linha({})] }, liv: { abertos: [linha({ id_apartamento: 5 })] } };
+    const { s, d } = montar(cen);
+    let r = await s.rodada();
+    assert.deepEqual(r.map((x) => x.ok), [true, true]);
+    const okAntes = d.coleta.get("liv").ultima_ok_em;
+    cen.liv = null;
+    r = await s.rodada();
+    assert.deepEqual(r.map((x) => [x.unidade, x.ok]), [["tout", true], ["liv", false]]);
+    const c = d.coleta.get("liv");
+    assert.equal(c.ok, false);
+    assert.equal(c.erro, "UnidadeIndisponivelError");
+    assert.equal(c.ultima_ok_em, okAntes);
+    assert.equal(d.status.get("tout:1").estado, "LIVRE");
+  });
+
+  test("CRM fora: não avança a memória; na volta grava o que faltou", async () => {
+    const cen = { tout: { abertos: [linha({})] } };
+    const { s, d } = montar(cen);
+    await s.rodada();
+    d.falhar = true;
+    cen.tout = { abertos: [linha({ id_historico: 11, estado: "SUJO" })], eventos: [linha({ id_historico: 10, fim: "2026-12-02T14:00:00.000" }), linha({ id_historico: 11, estado: "SUJO" })] };
+    const r = await s.rodada();
+    assert.equal(r[0].ok, false);
+    d.falhar = false;
+    const r2 = await s.rodada();
+    assert.deepEqual([r2[0].ok, r2[0].status, r2[0].eventos], [true, 1, 2]);
+    assert.equal(d.status.get("tout:1").estado, "SUJO");
+  });
+
+  test("restart: recarrega do destino e não regrava o que não mudou (instante, não texto)", async () => {
+    const cen = { tout: { abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700 })], em_curso: [{ id_locacao: 700, id_estadia: 700, id_apartamento: 1, id_cliente: 42, inicio: "2026-12-02T13:00:00.000" }] } };
+    const { s, d } = montar(cen);
+    await s.rodada();
+    // O banco devolve as datas em UTC: simula isso no destino.
+    for (const v of d.status.values()) v.estado_desde = new Date(v.estado_desde).toISOString();
+    for (const v of d.emCurso.values()) v.inicio = new Date(v.inicio).toISOString();
+    const s2 = new SuiteStatusService();
+    s2.config = s.config;
+    s2.destino = d;
+    s2.leitor = s.leitor;
+    const r = await s2.rodada();
+    assert.deepEqual([r[0].status, r[0].eventos, r[0].emCurso], [0, 0, 0]);
+  });
+
+  test("leitura em andamento: a rodada seguinte pula a unidade", async () => {
+    const { s } = montar({ tout: { abertos: [] } });
+    let liberar;
+    const lento = s.leitor;
+    s.leitor = (slug, sql) => (sql === SQL_TEM_ORDEM ? lento(slug, sql) : new Promise((ok) => (liberar = () => ok(lento(slug, sql)))));
+    const primeira = s.rodada();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const segunda = await s.rodada();
+    assert.equal(segunda[0].pulou, true);
+    liberar();
+    assert.equal((await primeira)[0].ok, true);
+  });
+
+  test("desligado: o bootstrap não agenda nada nem cria destino", () => {
+    const s = new SuiteStatusService();
+    s.config = lerConfigSuiteStatus({});
+    s.onApplicationBootstrap();
+    assert.equal(s.destino, null);
+  });
+});
+
+// ── Gravador Pg (só com TEST_DATABASE_URL; no CI, o Postgres do job) ─────────
+describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const { ddlOps, DestinoSuitesPg } = require("../lhg-api/dist/suite-status/suite-status.destino.js");
+  const schema = `ops_teste_${Math.random().toString(16).slice(2, 10)}`;
+  let pg;
+  let d;
+  const coleta = (o = {}) => ({ unidade: "tout", ultima_leitura_em: AGORA, ultima_ok_em: AGORA, ok: true, erro: null, replay_em: AGORA, wal_em_dia: true, atraso_s: 1, suites: 2, ...o });
+
+  test("DDL sugerido + gravação, releitura, fechamento e coleta", async () => {
+    pg = require("pg");
+    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(ddlOps(schema));
+    d = new DestinoSuitesPg(process.env.TEST_DATABASE_URL, schema);
+
+    const ec = { id_locacao: 700, id_estadia: 700, id_apartamento: 1, id_cliente: 42, inicio: "2026-12-02T13:00:00.000" };
+    const l1 = leitura({ abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700, id_estadia: 700 }), linha({ id_apartamento: 2, suite: "102", id_historico: 11 })], em_curso: [ec] });
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), l1, AGORA);
+    await d.gravar("tout", p1, coleta());
+
+    const e = await d.carregar("tout");
+    assert.equal(e.status.size, 2);
+    assert.equal(e.marca, 11);
+    assert.deepEqual(e.emCurso.get(700).id_cliente, 42);
+    // Recarregado (UTC) x leitura (fuso): sem mudança, nada a regravar.
+    const p2 = regras.planejar("tout", SP, e, l1, AGORA);
+    assert.deepEqual([p2.status.length, p2.eventos.length, p2.emCurso.length], [0, 0, 0]);
+
+    // Checkout: a locação fecha, o evento LOCADO ganha fim, a suíte 2 sai da lista.
+    const l3 = leitura({
+      abertos: [linha({ id_historico: 12, estado: "SUJO", id_apartamentostate: 701, inicio: "2026-12-02T15:00:00.000" })],
+      eventos: [linha({ estado: "LOCADO", id_apartamentostate: 700, id_estadia: 700, fim: "2026-12-02T15:00:00.000" }), linha({ id_historico: 12, estado: "SUJO", id_apartamentostate: 701, inicio: "2026-12-02T15:00:00.000" })],
+      fechadas: [{ id_locacao: 700, tipo_fim: "FINALIZADA", fim: "2026-12-02T15:00:00.000" }],
+    });
+    const p3 = regras.planejar("tout", SP, e, l3, AGORA);
+    await d.gravar("tout", p3, coleta({ suites: 1 }));
+    const ev = await c.query(`SELECT id_historico::int, fim IS NOT NULL AS fechado FROM ${schema}.suite_evento ORDER BY 1`);
+    assert.deepEqual(ev.rows.map((r) => [r.id_historico, r.fechado]), [[10, true], [11, false], [12, false]]);
+    const em = await c.query(`SELECT tipo_fim, fim FROM ${schema}.estadia_em_curso WHERE id_locacao = 700`);
+    assert.equal(em.rows[0].tipo_fim, "FINALIZADA");
+    assert.equal(em.rows[0].fim.toISOString(), "2026-12-02T18:00:00.000Z");
+    const st = await c.query(`SELECT id_apartamento FROM ${schema}.suite_status ORDER BY 1`);
+    assert.deepEqual(st.rows.map((r) => r.id_apartamento), [1]);
+
+    // Falha na réplica: ok=false, mas ultima_ok_em fica a última boa.
+    await d.gravarColeta(coleta({ ultima_leitura_em: "2026-12-02T17:05:00.000Z", ultima_ok_em: null, ok: false, erro: "timeout" }));
+    const co = await c.query(`SELECT ok, erro, ultima_ok_em FROM ${schema}.suite_coleta`);
+    assert.deepEqual([co.rows[0].ok, co.rows[0].erro, co.rows[0].ultima_ok_em.toISOString()], [false, "timeout", AGORA]);
+
+    await d.fechar();
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  });
+});
