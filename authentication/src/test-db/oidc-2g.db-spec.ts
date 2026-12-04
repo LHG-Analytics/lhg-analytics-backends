@@ -578,8 +578,8 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
       expect(c.body.link).toMatch(/^https:\/\/hub\.exemplo\.invalid\/convite#/);
       semSegredos(c.body.convite);
       expect(Object.keys(c.body).sort()).toEqual(['convite', 'email', 'link']);
-      // sem enviarEmail: nada enviado (compatível com o portal antigo)
-      expect(c.body.email).toEqual({ enviado: false });
+      // 04/12/2026: o convite SEMPRE vai por e-mail, mesmo sem enviarEmail
+      expect(c.body.email).toEqual({ enviado: true });
       const [ev] = await ultimos('invite.created');
       expect(ev.actorUserId).toBe(a.id);
       expect(ev.ip).toBe(IP);
@@ -593,6 +593,12 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
       expect(l.body.convites.every((x: any) => x.situacao === 'pendente')).toBe(
         true,
       );
+      // o estado do e-mail vem da auditoria (o último envio)
+      const naLista = l.body.convites.find(
+        (x: any) => x.id === c.body.convite.id,
+      );
+      expect(naLista.emailEnvio).toMatchObject({ estado: 'enviado' });
+      expect(Date.parse(naLista.emailEnvio.em)).not.toBeNaN();
       semSegredos(l.body);
 
       const nl = await chamar(
@@ -601,7 +607,7 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
         t,
       ).expect(200);
       expect(nl.body.link).not.toBe(c.body.link);
-      expect(nl.body.email).toEqual({ enviado: false });
+      expect(nl.body.email).toEqual({ enviado: true });
 
       await chamar('delete', `/convites/${c.body.convite.id}`, t).expect(200);
       const de = await chamar('delete', `/convites/${c.body.convite.id}`, t);
@@ -729,6 +735,11 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
         }).expect(201);
         expect(c.body.email).toEqual({ enviado: false, erro: 'FALHA_ENVIO' });
         expect(c.body.convite.situacao).toBe('pendente');
+        const l = await chamar('get', '/convites', t).expect(200);
+        expect(
+          l.body.convites.find((x: any) => x.id === c.body.convite.id)
+            .emailEnvio,
+        ).toMatchObject({ estado: 'falhou', erro: 'FALHA_ENVIO' });
         expect(c.body.link).toMatch(/#/);
         const [ev] = await ultimos('invite.email_failed');
         expect(ev.metadata).toEqual({
@@ -738,15 +749,17 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
         semLink(ev, c.body.link);
       });
 
-      it('link novo com enviarEmail: envia o link NOVO; corpo vazio continua aceito; enviarEmail não boolean → 400', async () => {
+      it('sempre envia: criar sem enviarEmail ou com false envia; link novo envia o link NOVO (corpo vazio ou false também); enviarEmail não boolean → 400', async () => {
         const a = await admin('mail-novo');
         const t = await tokenDo(a.email);
         const c = await chamar('post', '/convites', t, {
           email: novoEmail(),
           sistemas: ['cms'],
           validade: '7',
+          enviarEmail: false,
         }).expect(201);
-        expect(resend.corpos).toHaveLength(0);
+        expect(c.body.email).toEqual({ enviado: true });
+        expect(resend.corpos).toHaveLength(1);
         const nl = await chamar(
           'post',
           `/convites/${c.body.convite.id}/novo-link`,
@@ -754,17 +767,24 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
           { enviarEmail: true },
         ).expect(200);
         expect(nl.body.email).toEqual({ enviado: true });
-        expect(resend.corpos).toHaveLength(1);
-        expect(resend.corpos[0].text).toContain(nl.body.link);
-        expect(resend.corpos[0].text).not.toContain(c.body.link);
+        expect(resend.corpos).toHaveLength(2);
+        expect(resend.corpos[1].text).toContain(nl.body.link);
+        expect(resend.corpos[1].text).not.toContain(c.body.link);
         const vazio = await chamar(
           'post',
           `/convites/${c.body.convite.id}/novo-link`,
           t,
           {},
         ).expect(200);
-        expect(vazio.body.email).toEqual({ enviado: false });
-        expect(resend.corpos).toHaveLength(1);
+        expect(vazio.body.email).toEqual({ enviado: true });
+        const falso = await chamar(
+          'post',
+          `/convites/${c.body.convite.id}/novo-link`,
+          t,
+          { enviarEmail: false },
+        ).expect(200);
+        expect(falso.body.email).toEqual({ enviado: true });
+        expect(resend.corpos).toHaveLength(4);
         for (const ruim of ['sim', 1, null]) {
           const r1 = await chamar('post', '/convites', t, {
             email: novoEmail(),
@@ -789,7 +809,7 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
           { outro: true },
         );
         expect(outro.status).toBe(400);
-        expect(resend.corpos).toHaveLength(1);
+        expect(resend.corpos).toHaveLength(4);
       });
     });
   });
