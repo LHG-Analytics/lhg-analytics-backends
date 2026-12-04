@@ -206,6 +206,43 @@ function convitePublico(c: Convite) {
   };
 }
 
+/** Estado do e-mail de um convite, pelo último envio auditado. */
+export type EnvioDoConvite = {
+  estado: 'enviado' | 'falhou' | 'nao_enviado';
+  em: string | null;
+  erro?: string;
+};
+const SEM_ENVIO: EnvioDoConvite = { estado: 'nao_enviado', em: null };
+
+/**
+ * invitationId → o ÚLTIMO envio (eventos em ordem decrescente de data).
+ * Só lê invitationId e reason do metadata (sem e-mail, token nem link).
+ */
+export function envioPorConvite(
+  eventos: { at: Date; action: string; metadata: unknown }[],
+): Map<number, EnvioDoConvite> {
+  const mapa = new Map<number, EnvioDoConvite>();
+  for (const e of eventos) {
+    const m = (e.metadata ?? {}) as {
+      invitationId?: unknown;
+      reason?: unknown;
+    };
+    if (typeof m.invitationId !== 'number' || mapa.has(m.invitationId))
+      continue;
+    mapa.set(
+      m.invitationId,
+      e.action === 'invite.email_sent'
+        ? { estado: 'enviado', em: e.at.toISOString() }
+        : {
+            estado: 'falhou',
+            em: e.at.toISOString(),
+            ...(typeof m.reason === 'string' && { erro: m.reason }),
+          },
+    );
+  }
+  return mapa;
+}
+
 const validar = new ValidationPipe({
   whitelist: true,
   forbidNonWhitelisted: true,
@@ -756,35 +793,45 @@ export function rotasDeAdmin(d: AdminDeps): Router {
     rota(async (req, res) => {
       const filtro = String(req.query.situacao ?? '');
       const todos = (await d.invitations.list()) as unknown as Convite[];
+      const eventos = await d.prisma.auditEvent.findMany({
+        where: { action: { in: ['invite.email_sent', 'invite.email_failed'] } },
+        orderBy: { at: 'desc' },
+        select: { at: true, action: true, metadata: true },
+      });
+      const envios = envioPorConvite(eventos);
       const lista = todos
-        .map(convitePublico)
+        .map((x) => ({
+          ...convitePublico(x),
+          emailEnvio: envios.get(x.id) ?? SEM_ENVIO,
+        }))
         .filter((c) => !filtro || c.situacao === filtro);
       res.json({ convites: lista });
     }),
   );
 
-  /** enviarEmail: boolean opcional (ausente = false); outro tipo → 400. */
-  const lerEnviarEmail = (v: unknown): boolean => {
-    if (v === undefined) return false;
-    if (typeof v !== 'boolean') {
+  /**
+   * enviarEmail: aceito só por compatibilidade com o portal antigo (boolean
+   * opcional; outro tipo → 400). O VALOR é ignorado: o convite SEMPRE vai por
+   * e-mail (decisão do Danilo, 04/12/2026: o seletor desligava o envio sem a
+   * pessoa perceber). Só o portal usa estas rotas; a API legada não envia.
+   */
+  const conferirEnviarEmail = (v: unknown): void => {
+    if (v !== undefined && typeof v !== 'boolean') {
       throw new ErroAdmin(400, 'INVALID_BODY', 'enviarEmail deve ser boolean');
     }
-    return v;
   };
 
   /**
-   * Envia o convite por e-mail, se pedido, e audita o resultado
-   * (invite.email_sent / invite.email_failed, sem token nem link). Nunca
-   * derruba a criação: o link continua na resposta como reserva.
+   * Envia o convite por e-mail e audita o resultado (invite.email_sent /
+   * invite.email_failed, sem token nem link). Nunca derruba a criação: o
+   * link continua na resposta como reserva.
    */
   async function enviarConvite(
-    pedido: boolean,
     inv: Convite,
     link: string | null,
     c: Chamador,
     req: Request,
   ): Promise<EmailDoConvite> {
-    if (!pedido) return { enviado: false };
     let r: EmailDoConvite;
     if (!d.email || !link) {
       r = { enviado: false, erro: 'NAO_CONFIGURADO' };
@@ -834,7 +881,7 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         'motivo',
         'enviarEmail',
       ]);
-      const enviarEmail = lerEnviarEmail(b.enviarEmail);
+      conferirEnviarEmail(b.enviarEmail);
       const validity = VALIDADE[String(b.validade)];
       if (!validity) {
         throw new ErroAdmin(
@@ -857,13 +904,7 @@ export function rotasDeAdmin(d: AdminDeps): Router {
       )) as CreateInvitationDto;
       const criado = await d.invitations.create(dto, ator(c, req));
       const convite = criado as unknown as Convite;
-      const email = await enviarConvite(
-        enviarEmail,
-        convite,
-        criado.link,
-        c,
-        req,
-      );
+      const email = await enviarConvite(convite, criado.link, c, req);
       res.status(201).json({
         convite: convitePublico(convite),
         // O link aparece SÓ nesta resposta (o token não é guardado).
@@ -898,13 +939,13 @@ export function rotasDeAdmin(d: AdminDeps): Router {
           typeof req.body === 'object' &&
           !Object.keys(req.body).length);
       const b = vazio ? {} : corpoCom(req.body, ['enviarEmail']);
-      const enviarEmail = lerEnviarEmail(b.enviarEmail);
+      conferirEnviarEmail(b.enviarEmail);
       const n = await d.invitations.newLink(
         idDoConvite(req.params.id),
         ator(c, req),
       );
       const convite = n as unknown as Convite;
-      const email = await enviarConvite(enviarEmail, convite, n.link, c, req);
+      const email = await enviarConvite(convite, n.link, c, req);
       res.json({
         convite: convitePublico(convite),
         link: n.link,
