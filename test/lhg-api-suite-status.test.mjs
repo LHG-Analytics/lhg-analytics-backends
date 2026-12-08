@@ -464,3 +464,116 @@ describe("destino Pg: reserva_do_dia", { skip: !process.env.TEST_DATABASE_URL &&
     await c.end();
   });
 });
+
+// ── Acompanhantes da estadia em curso (coluna ids_acompanhantes) ────────────
+describe("acompanhantes", () => {
+  const ec = (o) => ({ id_locacao: 700, id_estadia: 700, id_apartamento: 1, id_cliente: 42, inicio: "2026-12-02T13:00:00.000", ...o });
+
+  test("consulta: ids da estadia inteira (todas as pernas), sem o titular, só ids", () => {
+    const sql = sqlLeitura({ categorias: [6], marca: 1, pendentes: [], pendentesLocacao: [], temOrdem: false });
+    assert.match(sql, /AS ids_acompanhantes/);
+    assert.match(sql, /FROM sobe s2 JOIN col_locacaoapartamento_cliente x ON x\.id_locacaoapartamento = s2\.atual/);
+    assert.match(sql, /x\.id_cliente IS DISTINCT FROM t\.id_cliente/);
+    assert.doesNotMatch(sql, /nome|cpf|documento|telefone|email/i);
+  });
+
+  test("normaliza: distintos, em ordem; vazio vira null", () => {
+    assert.deepEqual(regras.normalizarIds(["9", 3, 3]), [3, 9]);
+    assert.equal(regras.normalizarIds([]), null);
+    assert.equal(regras.normalizarIds(null), null);
+  });
+
+  test("regras: grava ao abrir, regrava quando entra/sai acompanhante, ignora a mesma lista em outra ordem", () => {
+    const p1 = regras.planejar("tout", SP, regras.estadoVazio(), leitura({ em_curso: [ec({ ids_acompanhantes: [77] })] }), AGORA);
+    assert.deepEqual(p1.emCurso.map((x) => [x.id_cliente, x.ids_acompanhantes]), [[42, [77]]]);
+    assert.equal(regras.planejar("tout", SP, p1.novoEstado, leitura({ em_curso: [ec({ ids_acompanhantes: [77] })] }), AGORA).emCurso.length, 0);
+    const p2 = regras.planejar("tout", SP, p1.novoEstado, leitura({ em_curso: [ec({ ids_acompanhantes: [88, 77] })] }), AGORA);
+    assert.deepEqual(p2.emCurso.map((x) => x.ids_acompanhantes), [[77, 88]]);
+    assert.equal(regras.planejar("tout", SP, p2.novoEstado, leitura({ em_curso: [ec({ ids_acompanhantes: [77, 88] })] }), AGORA).emCurso.length, 0);
+    const p3 = regras.planejar("tout", SP, p2.novoEstado, leitura({ em_curso: [ec({ ids_acompanhantes: [] })] }), AGORA);
+    assert.deepEqual(p3.emCurso.map((x) => x.ids_acompanhantes), [null]);
+  });
+
+  function montar(cen, colunaAcompanhantes) {
+    const s = new SuiteStatusService();
+    s.config = { ...s.config, ativo: true, unidades: Object.keys(cen) };
+    const d = new DestinoSuitesMemoria();
+    d.colunaAcompanhantes = colunaAcompanhantes;
+    s.destino = d;
+    let t = Date.parse(AGORA);
+    s.agora = () => new Date((t += 30_000));
+    s.leitor = async (slug, sql) => {
+      if (sql === SQL_TEM_ORDEM) return { tem_ordem: true };
+      const c = cen[slug];
+      return { ...leitura(), abertos: c.abertos, em_curso: c.em_curso };
+    };
+    return { s, d };
+  }
+
+  test("serviço: destino SEM a coluna grava como antes (só titular), sem regravar a cada rodada; quando a coluna aparece, regrava as abertas com acompanhantes", async () => {
+    const cen = { tout: { abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700 })], em_curso: [ec({ ids_acompanhantes: [77] })] } };
+    const { s, d } = montar(cen, false);
+    let r = await s.rodada();
+    assert.deepEqual([r[0].ok, r[0].emCurso], [true, 1]);
+    assert.deepEqual([d.emCurso.get("tout:700").id_cliente, d.emCurso.get("tout:700").ids_acompanhantes], [42, null]);
+    r = await s.rodada();
+    assert.deepEqual([r[0].ok, r[0].emCurso], [true, 0]);
+    // O CRM cria a coluna com o coletor rodando.
+    d.colunaAcompanhantes = true;
+    r = await s.rodada();
+    assert.deepEqual([r[0].ok, r[0].emCurso], [true, 1]);
+    assert.deepEqual(d.emCurso.get("tout:700").ids_acompanhantes, [77]);
+    r = await s.rodada();
+    assert.deepEqual([r[0].ok, r[0].status, r[0].eventos, r[0].emCurso], [true, 0, 0, 0]);
+  });
+
+  test("serviço: estadia sem acompanhante (LIV/Altana) fica null e não gera regravação", async () => {
+    const cen = { liv: { abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700 })], em_curso: [ec({ ids_acompanhantes: [] })] } };
+    const { s, d } = montar(cen, true);
+    await s.rodada();
+    assert.equal(d.emCurso.get("liv:700").ids_acompanhantes, null);
+    const r = await s.rodada();
+    assert.equal(r[0].emCurso, 0);
+  });
+});
+
+describe("destino Pg: ids_acompanhantes", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  test("sem a coluna grava como antes; com a coluna grava, recarrega e não regrava", async () => {
+    const { ddlOps, DestinoSuitesPg } = require("../lhg-api/dist/suite-status/suite-status.destino.js");
+    const pg = require("pg");
+    const schema = `ops_teste_${Math.random().toString(16).slice(2, 10)}`;
+    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(ddlOps(schema));
+    // Destino ainda SEM a coluna (como em produção antes da migration do CRM).
+    await c.query(`ALTER TABLE ${schema}.estadia_em_curso DROP COLUMN ids_acompanhantes`);
+    const coleta = { unidade: "tout", ultima_leitura_em: AGORA, ultima_ok_em: AGORA, ok: true, erro: null, replay_em: AGORA, wal_em_dia: true, atraso_s: 1, suites: 1 };
+    const ec = { id_locacao: 700, id_estadia: 700, id_apartamento: 1, id_cliente: 42, inicio: "2026-12-02T13:00:00.000", ids_acompanhantes: [88, 77] };
+    const l = leitura({ abertos: [linha({ estado: "LOCADO", id_apartamentostate: 700, id_estadia: 700 })], em_curso: [ec] });
+
+    const d1 = new DestinoSuitesPg(process.env.TEST_DATABASE_URL, schema);
+    assert.equal(await d1.acompanhantes(), false);
+    await d1.gravar("tout", regras.planejar("tout", SP, regras.estadoVazio(), l, AGORA), coleta);
+    const e1 = await d1.carregar("tout", false, false);
+    assert.deepEqual([e1.emCurso.get(700).id_cliente, e1.emCurso.get(700).ids_acompanhantes], [42, null]);
+    await d1.fechar();
+
+    // O CRM cria a coluna; um destino novo (ou depois de 5 min) a enxerga.
+    await c.query(`ALTER TABLE ${schema}.estadia_em_curso ADD COLUMN ids_acompanhantes bigint[]`);
+    const d2 = new DestinoSuitesPg(process.env.TEST_DATABASE_URL, schema);
+    assert.equal(await d2.acompanhantes(), true);
+    const e2 = await d2.carregar("tout", false, true);
+    const p = regras.planejar("tout", SP, e2, l, AGORA);
+    assert.equal(p.emCurso.length, 1);
+    await d2.gravar("tout", p, coleta);
+    const row = await c.query(`SELECT ids_acompanhantes::text AS a FROM ${schema}.estadia_em_curso WHERE id_locacao = 700`);
+    assert.equal(row.rows[0].a, "{77,88}");
+    const e3 = await d2.carregar("tout", false, true);
+    assert.deepEqual(e3.emCurso.get(700).ids_acompanhantes, [77, 88]);
+    assert.equal(regras.planejar("tout", SP, e3, l, AGORA).emCurso.length, 0);
+
+    await d2.fechar();
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  });
+});
