@@ -33,6 +33,8 @@ export interface LinhaEmCurso {
   id_apartamento: number;
   id_cliente: number | null;
   inicio: string;
+  /** Clientes da mesma estadia (todas as pernas da troca), sem o titular. */
+  ids_acompanhantes?: number[] | null;
 }
 
 export interface LinhaFechada {
@@ -99,6 +101,11 @@ export interface RegistroEmCurso {
   id_estadia: number | null;
   id_apartamento: number;
   id_cliente: number | null;
+  /**
+   * Acompanhantes (ids de cliente da mesma estadia, sem o titular), em ordem
+   * crescente; null quando não há (ou quando o destino ainda não tem a coluna).
+   */
+  ids_acompanhantes: number[] | null;
   inicio: string;
   fim: string | null;
   tipo_fim: string | null;
@@ -276,7 +283,8 @@ export function planejar(
   }
 
   // ── estadia_em_curso ──
-  // Grava ao abrir e quando muda o titular (ou a suíte/estadia); fecha quando
+  // Grava ao abrir e quando muda o titular ou os acompanhantes (ou a
+  // suíte/estadia); fecha quando
   // a locação termina. A que sumiu dos abertos mas ainda não tem fim no
   // Automo continua pendente (a próxima leitura pergunta de novo).
   const emCurso: RegistroEmCurso[] = [];
@@ -288,6 +296,7 @@ export function planejar(
       id_estadia: l.id_estadia,
       id_apartamento: l.id_apartamento,
       id_cliente: l.id_cliente,
+      ids_acompanhantes: normalizarIds(l.ids_acompanhantes),
       inicio: isoDoFuso(l.inicio, fuso),
       fim: null,
       tipo_fim: null,
@@ -296,6 +305,7 @@ export function planejar(
     if (
       !antes ||
       antes.id_cliente !== reg.id_cliente ||
+      !mesmosIds(antes.ids_acompanhantes, reg.ids_acompanhantes) ||
       antes.id_apartamento !== reg.id_apartamento ||
       antes.id_estadia !== reg.id_estadia ||
       !mesmoInstante(antes.inicio, reg.inicio)
@@ -437,6 +447,22 @@ export function classeDoErro(e: unknown): string {
 }
 
 /** Mesmo instante, qualquer que seja o deslocamento (o banco devolve em UTC). */
+/** Ids distintos em ordem crescente; lista vazia vira null (contrato). */
+export function normalizarIds(
+  xs: readonly (number | string)[] | null | undefined
+): number[] | null {
+  if (!xs || !xs.length) return null;
+  const ns = [...new Set(xs.map(Number))].filter(Number.isSafeInteger);
+  return ns.length ? ns.sort((a, b) => a - b) : null;
+}
+
+function mesmosIds(
+  a: readonly number[] | null | undefined,
+  b: readonly number[] | null | undefined
+): boolean {
+  return (a ?? []).join(',') === (b ?? []).join(',');
+}
+
 function mesmoInstante(a: string, b: string): boolean {
   return Date.parse(a) === Date.parse(b);
 }

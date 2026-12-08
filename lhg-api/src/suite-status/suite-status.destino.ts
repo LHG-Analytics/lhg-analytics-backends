@@ -18,11 +18,21 @@ import {
   RegistroReserva,
   RegistroStatus,
   estadoVazio,
+  normalizarIds,
 } from './suite-status.regras';
 
 export interface DestinoSuites {
   /** O que já está gravado da unidade (para não regravar tudo depois de um restart). */
-  carregar(unidade: string, comReservas?: boolean): Promise<EstadoUnidade>;
+  carregar(
+    unidade: string,
+    comReservas?: boolean,
+    comAcompanhantes?: boolean
+  ): Promise<EstadoUnidade>;
+  /**
+   * O destino já tem a coluna estadia_em_curso.ids_acompanhantes? Sem ela o
+   * coletor grava como antes (só o titular) e não quebra.
+   */
+  acompanhantes(): Promise<boolean>;
   gravar(unidade: string, plano: Plano, coleta: RegistroColeta): Promise<void>;
   /** Só a linha de coleta (leitura da réplica falhou). */
   gravarColeta(coleta: RegistroColeta): Promise<void>;
@@ -66,6 +76,13 @@ const COLS_EM_CURSO = {
   fim: 'timestamptz',
   tipo_fim: 'text',
 };
+/** Com a coluna nova do CRM (ids de cliente da estadia, sem o titular). */
+const COLS_EM_CURSO_ACOMP = {
+  ...COLS_EM_CURSO,
+  ids_acompanhantes: 'bigint[]',
+};
+/** Sem a coluna, o coletor volta a olhar de tempos em tempos (o CRM pode criá-la depois). */
+const REVER_COLUNA_MS = 5 * 60_000;
 const COLS_RESERVA = {
   unidade: 'text',
   id_reserva: 'bigint',
@@ -140,7 +157,32 @@ export class DestinoSuitesPg implements DestinoSuites {
     return `"${this.schema}"."${nome}"`;
   }
 
-  async carregar(unidade: string, comReservas = false): Promise<EstadoUnidade> {
+  /** Coluna presente fica em cache; ausente é conferida de novo a cada 5 min. */
+  private colunaAcomp: { tem: boolean; em: number } | null = null;
+
+  async acompanhantes(): Promise<boolean> {
+    const c = this.colunaAcomp;
+    if (c && (c.tem || Date.now() - c.em < REVER_COLUNA_MS)) return c.tem;
+    try {
+      const r = await this.pool.query(
+        `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = $1 AND table_name = 'estadia_em_curso'
+                          AND column_name = 'ids_acompanhantes') AS tem`,
+        [this.schema]
+      );
+      this.colunaAcomp = { tem: r.rows[0]?.tem === true, em: Date.now() };
+    } catch {
+      // Na dúvida, grava como antes (só o titular): nunca quebra a coleta.
+      this.colunaAcomp = { tem: false, em: Date.now() };
+    }
+    return this.colunaAcomp.tem;
+  }
+
+  async carregar(
+    unidade: string,
+    comReservas = false,
+    comAcompanhantes = false
+  ): Promise<EstadoUnidade> {
     const e = estadoVazio();
     const st = await this.pool.query(
       `SELECT unidade, id_apartamento, suite, categoria_id, categoria, estado,
@@ -163,6 +205,7 @@ export class DestinoSuitesPg implements DestinoSuites {
     e.marca = m.rows[0]?.m ? Number(m.rows[0].m) : null;
     const ec = await this.pool.query(
       `SELECT unidade, id_locacao, id_estadia, id_apartamento, id_cliente,
+              ${comAcompanhantes ? 'ids_acompanhantes::text[] AS ids_acompanhantes,' : ''}
               to_char(inicio AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS inicio
        FROM ${this.t('estadia_em_curso')} WHERE unidade = $1 AND fim IS NULL`,
       [unidade]
@@ -174,6 +217,9 @@ export class DestinoSuitesPg implements DestinoSuites {
         id_estadia: r.id_estadia === null ? null : Number(r.id_estadia),
         id_apartamento: Number(r.id_apartamento),
         id_cliente: r.id_cliente === null ? null : Number(r.id_cliente),
+        ids_acompanhantes: comAcompanhantes
+          ? normalizarIds(r.ids_acompanhantes ?? null)
+          : null,
         inicio: r.inicio,
         fim: null,
         tipo_fim: null,
@@ -241,10 +287,14 @@ export class DestinoSuitesPg implements DestinoSuites {
         );
       }
       if (plano.emCurso.length) {
+        // Sem a coluna no destino, o campo extra do JSON é ignorado (grava como antes).
+        const cols = this.colunaAcomp?.tem
+          ? COLS_EM_CURSO_ACOMP
+          : COLS_EM_CURSO;
         await cli.query(
           sqlUpsert(
             this.t('estadia_em_curso'),
-            COLS_EM_CURSO,
+            cols,
             ['unidade', 'id_locacao'],
             ['gravado_em = now()']
           ),
@@ -345,8 +395,18 @@ export class DestinoSuitesMemoria implements DestinoSuites {
   gravacoes = 0;
   /** Os testes ligam para simular o CRM fora. */
   falhar = false;
+  /** Os testes desligam para simular o destino ainda sem a coluna nova. */
+  colunaAcompanhantes = true;
 
-  async carregar(unidade: string, comReservas = false): Promise<EstadoUnidade> {
+  async acompanhantes(): Promise<boolean> {
+    return this.colunaAcompanhantes;
+  }
+
+  async carregar(
+    unidade: string,
+    comReservas = false,
+    comAcompanhantes = false
+  ): Promise<EstadoUnidade> {
     if (this.falhar) throw new Error('destino fora');
     const e = estadoVazio();
     for (const s of this.status.values())
@@ -358,7 +418,10 @@ export class DestinoSuitesMemoria implements DestinoSuites {
     e.marca = ids.length ? Math.max(...ids) : null;
     for (const c of this.emCurso.values())
       if (c.unidade === unidade && c.fim === null)
-        e.emCurso.set(c.id_locacao, { ...c });
+        e.emCurso.set(c.id_locacao, {
+          ...c,
+          ids_acompanhantes: comAcompanhantes ? c.ids_acompanhantes : null,
+        });
     if (comReservas)
       for (const r of this.reservas.values())
         if (r.unidade === unidade) e.reservas.set(r.id_reserva, { ...r });
@@ -378,7 +441,13 @@ export class DestinoSuitesMemoria implements DestinoSuites {
     for (const ev of plano.eventos)
       this.eventos.set(`${unidade}:${ev.id_historico}:${ev.inicio}`, { ...ev });
     for (const c of plano.emCurso)
-      this.emCurso.set(`${unidade}:${c.id_locacao}`, { ...c });
+      this.emCurso.set(`${unidade}:${c.id_locacao}`, {
+        ...c,
+        // Sem a coluna, o que fica gravado é só o titular (como antes).
+        ids_acompanhantes: this.colunaAcompanhantes
+          ? c.ids_acompanhantes
+          : null,
+      });
     for (const r of plano.reservas)
       this.reservas.set(`${unidade}:${r.id_reserva}`, { ...r });
     await this.gravarColeta(coleta);
@@ -421,7 +490,7 @@ CREATE TABLE IF NOT EXISTS ${s}.suite_evento (
 );
 CREATE TABLE IF NOT EXISTS ${s}.estadia_em_curso (
   unidade text NOT NULL, id_locacao bigint NOT NULL, id_estadia bigint, id_apartamento integer NOT NULL,
-  id_cliente bigint, inicio timestamptz NOT NULL, fim timestamptz, tipo_fim text,
+  id_cliente bigint, ids_acompanhantes bigint[], inicio timestamptz NOT NULL, fim timestamptz, tipo_fim text,
   gravado_em timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (unidade, id_locacao)
 );
