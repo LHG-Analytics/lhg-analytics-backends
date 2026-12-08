@@ -56,6 +56,27 @@ export function opcoesConexao(url: string, ca: string | null): { connectionStrin
   return { connectionString: u.toString(), ssl: { ca, rejectUnauthorized: true, servername: u.hostname } };
 }
 
+/**
+ * INSERT … SELECT FROM jsonb_to_recordset: um parâmetro por bloco, sem limite
+ * de parâmetros. O MESMO SQL do ETL da noite e da carga sob demanda.
+ */
+export function sqlUpsertRaw(schema: string, t: TabelaRaw): string {
+  const tab = `"${schema}"."${t.nome}"`;
+  const cols = t.colunas.map((c) => c.nome);
+  const tipos = t.colunas.map((c) => `${c.nome} ${c.tipo}`).join(', ');
+  const set = t.colunas
+    .filter((c) => !t.chave.includes(c.nome))
+    .map((c) =>
+      c.manterSeNulo ? `${c.nome} = COALESCE(EXCLUDED.${c.nome}, ${tab}.${c.nome})` : `${c.nome} = EXCLUDED.${c.nome}`,
+    );
+  set.push('atualizado_em = now()');
+  return (
+    `INSERT INTO ${tab} (${cols.join(', ')}) ` +
+    `SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos}) ` +
+    `ON CONFLICT (${t.chave.join(', ')}) DO UPDATE SET ${set.join(', ')}`
+  );
+}
+
 // ── Pg ─────────────────────────────────────────────────────────────────────
 export class DestinoPg implements DestinoCrm {
   private pool: Pool;
@@ -81,23 +102,8 @@ export class DestinoPg implements DestinoCrm {
     return r.rows[0]?.ate ?? null;
   }
 
-  /** INSERT … SELECT FROM jsonb_to_recordset: um parâmetro por bloco, sem limite de parâmetros. */
   private sqlUpsert(t: TabelaRaw): string {
-    const cols = t.colunas.map((c) => c.nome);
-    const tipos = t.colunas.map((c) => `${c.nome} ${c.tipo}`).join(', ');
-    const set = t.colunas
-      .filter((c) => !t.chave.includes(c.nome))
-      .map((c) =>
-        c.manterSeNulo
-          ? `${c.nome} = COALESCE(EXCLUDED.${c.nome}, ${this.t(t.nome)}.${c.nome})`
-          : `${c.nome} = EXCLUDED.${c.nome}`,
-      );
-    set.push('atualizado_em = now()');
-    return (
-      `INSERT INTO ${this.t(t.nome)} (${cols.join(', ')}) ` +
-      `SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos}) ` +
-      `ON CONFLICT (${t.chave.join(', ')}) DO UPDATE SET ${set.join(', ')}`
-    );
+    return sqlUpsertRaw(this.schema, t);
   }
 
   /** A tabela existe no schema de destino? (to_regclass: barato, sem erro se não existir) */
