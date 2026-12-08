@@ -11,6 +11,7 @@
  */
 import * as moment from 'moment-timezone';
 import { ESTADOS_DE_LOCACAO } from './suite-status.sql';
+import { RESERVAS_ANTES_MS, RESERVAS_DEPOIS_MS } from './suite-status.config';
 
 /** Uma linha do histórico como a consulta devolve (datas em texto local). */
 export interface LinhaHistorico {
@@ -49,6 +50,46 @@ export interface Leitura {
   eventos: LinhaHistorico[];
   em_curso: LinhaEmCurso[];
   fechadas: LinhaFechada[];
+  /** Só com SUITE_STATUS_RESERVAS=true. */
+  reservas?: LinhaReserva[];
+}
+
+/** Uma reserva como a consulta devolve (datas em texto local). */
+export interface LinhaReserva {
+  id_reserva: number;
+  versao: number | null;
+  id_apartamento_reservado: number | null;
+  categoria_id: number | null;
+  inicio_previsto: string;
+  fim_previsto: string | null;
+  periodo: string | null;
+  origem: string;
+  id_cliente: number | null;
+  id_reserva_externa: string | null;
+  cancelada_em: string | null;
+  no_show: boolean;
+  id_locacao: number | null;
+  criada_em: string | null;
+}
+
+/** ops.reserva_do_dia: só ids e horários (sem nome, documento ou contato). */
+export interface RegistroReserva {
+  unidade: string;
+  id_reserva: number;
+  id_apartamento_reservado: number | null;
+  categoria_id: number | null;
+  inicio_previsto: string;
+  fim_previsto: string | null;
+  periodo: string | null;
+  origem: string;
+  id_cliente: number | null;
+  id_reserva_externa: string | null;
+  cancelada_em: string | null;
+  no_show: boolean;
+  id_locacao: number | null;
+  criada_em: string | null;
+  versao: number | null;
+  visto_em: string;
 }
 
 /** ops.estadia_em_curso: só ids internos (o CRM resolve a pessoa no servidor). */
@@ -113,6 +154,8 @@ export interface EstadoUnidade {
   pendentes: number[];
   /** Locações em curso já gravadas (fim nulo), por id_locacao. */
   emCurso: Map<number, RegistroEmCurso>;
+  /** Reservas acompanhadas (última versão gravada), por id_reserva. */
+  reservas: Map<number, RegistroReserva>;
 }
 
 export interface Plano {
@@ -120,6 +163,8 @@ export interface Plano {
   remover: number[];
   eventos: RegistroEvento[];
   emCurso: RegistroEmCurso[];
+  /** Só com SUITE_STATUS_RESERVAS=true; vazio = nada a gravar em reserva_do_dia. */
+  reservas: RegistroReserva[];
   novoEstado: EstadoUnidade;
 }
 
@@ -128,6 +173,7 @@ export const estadoVazio = (): EstadoUnidade => ({
   marca: null,
   pendentes: [],
   emCurso: new Map(),
+  reservas: new Map(),
 });
 
 const FMT_LOCAL = 'YYYY-MM-DDTHH:mm:ss.SSS';
@@ -275,18 +321,103 @@ export function planejar(
     }
   }
 
+  // ── reserva_do_dia (só quando a leitura trouxe reservas) ──
+  const { reservas, novo: novasReservas } = leitura.reservas
+    ? planejarReservas(
+        unidade,
+        fuso,
+        anterior.reservas,
+        leitura.reservas,
+        agoraIso
+      )
+    : { reservas: [], novo: anterior.reservas };
+
   return {
     status,
     remover,
     eventos,
     emCurso,
+    reservas,
     novoEstado: {
       status: novoStatus,
       marca,
       pendentes: leitura.abertos.map(l => l.id_historico),
       emCurso: novoEmCurso,
+      reservas: novasReservas,
     },
   };
+}
+
+/**
+ * Reservas: grava a que é nova ou mudou (versão, horário, suíte, situação,
+ * entrada). A que sai da janela (ou some do Automo) não é tocada: a linha
+ * fica com a última versão vista, e o CRM a apaga depois de 7 dias.
+ */
+export function planejarReservas(
+  unidade: string,
+  fuso: string,
+  anteriores: Map<number, RegistroReserva>,
+  linhas: LinhaReserva[],
+  agoraIso: string
+): { reservas: RegistroReserva[]; novo: Map<number, RegistroReserva> } {
+  const reservas: RegistroReserva[] = [];
+  const novo = new Map<number, RegistroReserva>();
+  const iso = (x: string | null) => (x ? isoDoFuso(x, fuso) : null);
+  for (const l of linhas) {
+    const reg: RegistroReserva = {
+      unidade,
+      id_reserva: l.id_reserva,
+      id_apartamento_reservado: l.id_apartamento_reservado,
+      categoria_id: l.categoria_id,
+      inicio_previsto: isoDoFuso(l.inicio_previsto, fuso),
+      fim_previsto: iso(l.fim_previsto),
+      periodo: l.periodo,
+      origem: l.origem,
+      id_cliente: l.id_cliente,
+      id_reserva_externa: l.id_reserva_externa,
+      cancelada_em: iso(l.cancelada_em),
+      no_show: l.no_show,
+      id_locacao: l.id_locacao,
+      criada_em: iso(l.criada_em),
+      versao: l.versao,
+      visto_em: agoraIso,
+    };
+    const antes = anteriores.get(l.id_reserva);
+    const mudou = !antes || reservaMudou(antes, reg);
+    if (mudou) reservas.push(reg);
+    // Só segue acompanhando a que ainda está na janela; a que saiu teve a
+    // última versão gravada agora e deixa de ser pedida.
+    const ini = Date.parse(reg.inicio_previsto);
+    const agora = Date.parse(agoraIso);
+    if (ini >= agora - RESERVAS_ANTES_MS && ini < agora + RESERVAS_DEPOIS_MS) {
+      novo.set(l.id_reserva, mudou ? reg : antes!);
+    }
+  }
+  return { reservas, novo };
+}
+
+function reservaMudou(a: RegistroReserva, b: RegistroReserva): boolean {
+  const t = (x: string | null, y: string | null) =>
+    x === null || y === null ? x !== y : !mesmoInstante(x, y);
+  return (
+    a.versao !== b.versao ||
+    a.id_apartamento_reservado !== b.id_apartamento_reservado ||
+    a.categoria_id !== b.categoria_id ||
+    t(a.inicio_previsto, b.inicio_previsto) ||
+    t(a.fim_previsto, b.fim_previsto) ||
+    t(a.cancelada_em, b.cancelada_em) ||
+    a.no_show !== b.no_show ||
+    a.id_locacao !== b.id_locacao ||
+    a.periodo !== b.periodo ||
+    a.origem !== b.origem ||
+    a.id_cliente !== b.id_cliente ||
+    a.id_reserva_externa !== b.id_reserva_externa
+  );
+}
+
+/** As reservas que a próxima leitura pede de novo mesmo fora da janela (para pegar a última versão). */
+export function pendentesReserva(e: EstadoUnidade): number[] {
+  return [...e.reservas.keys()];
 }
 
 /** As locações em curso que a próxima leitura precisa checar se fecharam (busca pela PK). */
