@@ -15,8 +15,11 @@
  * Registro em raw.sob_demanda_runs só com contagens e a classe do erro.
  * 1 conexão do papel do ETL (crm_etl_lhg). Desligado por padrão:
  *
- *   CRM_SOB_DEMANDA   true = liga (exige o ETL e a PII configurados);
- *                     só nas unidades de CRM_PII_UNIDADES.
+ *   CRM_SOB_DEMANDA            true = liga (exige o ETL e a PII configurados);
+ *                              só nas unidades de CRM_PII_UNIDADES.
+ *   CRM_SOB_DEMANDA_UNIDADES   opcional: restringe a carga a algumas unidades
+ *                              (subconjunto de CRM_PII_UNIDADES; ausente = todas
+ *                              as da PII). Não mexe na PII da noite.
  *
  * Nunca loga dado pessoal: só unidade, contagens e tempo.
  */
@@ -355,10 +358,16 @@ export function lerConfigSobDemanda(env: NodeJS.ProcessEnv, etl: CrmEtlConfig): 
   if (env.CRM_SOB_DEMANDA !== 'true') motivo = 'CRM_SOB_DEMANDA não é true';
   else if (!etl.ativo) motivo = `ETL desligado (${etl.motivo})`;
   else if (!etl.pii) motivo = `PII desligada (${etl.piiMotivo})`;
+  const lista = (env.CRM_SOB_DEMANDA_UNIDADES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!motivo && lista.some((u) => !etl.pii!.unidades.includes(u)))
+    motivo = 'CRM_SOB_DEMANDA_UNIDADES fora de CRM_PII_UNIDADES';
   return {
     ativo: motivo === null,
     motivo,
-    unidades: motivo ? [] : [...etl.pii!.unidades],
+    unidades: motivo ? [] : lista.length ? [...new Set(lista)] : [...etl.pii!.unidades],
   };
 }
 
