@@ -41,6 +41,7 @@ import {
   classeDoErro,
   pendentesLocacao,
   pendentesReserva,
+  normalizarIds,
   planejar,
 } from './suite-status.regras';
 import {
@@ -76,6 +77,8 @@ export class SuiteStatusService
   agora: () => Date = () => new Date();
 
   private estados = new Map<string, EstadoUnidade>();
+  /** Unidades cujo estado foi carregado JÁ com a coluna dos acompanhantes. */
+  private acompCarregado = new Set<string>();
   private temOrdem = new Map<string, boolean>();
   private rodando = new Set<string>();
   private ultimaOk = new Map<string, string>();
@@ -145,11 +148,25 @@ export class SuiteStatusService
       return { unidade, ok: false, erro: 'unidade fora do registry' };
     const agoraIso = this.agora().toISOString();
 
+    // A coluna dos acompanhantes existe no destino? (O CRM pode criá-la com
+    // o coletor rodando.) Quando passa a existir, recarrega o estado da
+    // unidade: as estadias abertas são regravadas com os acompanhantes.
+    const comAcomp = await destino.acompanhantes().catch(() => false);
+    if (comAcomp !== this.acompCarregado.has(unidade)) {
+      this.estados.delete(unidade);
+      if (comAcomp) this.acompCarregado.add(unidade);
+      else this.acompCarregado.delete(unidade);
+    }
+
     // Sem o estado gravado, não dá para saber o que mudou: carrega antes de ler.
     let anterior = this.estados.get(unidade);
     if (!anterior) {
       try {
-        anterior = await destino.carregar(unidade, this.config.reservas);
+        anterior = await destino.carregar(
+          unidade,
+          this.config.reservas,
+          comAcomp
+        );
         this.estados.set(unidade, anterior);
       } catch (e) {
         return this.falhou(unidade, 'destino', e);
@@ -177,6 +194,15 @@ export class SuiteStatusService
           : null,
       };
       leitura = normalizarLeitura(await this.leitor(unidade, sqlLeitura(p)));
+      // Sem a coluna no destino, ignora os acompanhantes (grava como antes).
+      if (!comAcomp)
+        leitura = {
+          ...leitura,
+          em_curso: leitura.em_curso.map(x => ({
+            ...x,
+            ids_acompanhantes: null,
+          })),
+        };
     } catch (e) {
       const coleta: RegistroColeta = {
         unidade,
@@ -306,6 +332,11 @@ export function normalizarLeitura(r: Record<string, unknown>): Leitura {
       id_apartamento: Number(x.id_apartamento),
       id_cliente: num(x.id_cliente),
       inicio: String(x.inicio),
+      ids_acompanhantes: normalizarIds(
+        Array.isArray(x.ids_acompanhantes)
+          ? (x.ids_acompanhantes as (number | string)[])
+          : null
+      ),
     })),
     fechadas: lista(r.fechadas).map(x => ({
       id_locacao: Number(x.id_locacao),

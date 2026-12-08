@@ -11,7 +11,8 @@
  * - em_curso: as locações abertas (suíte em LOCADO/CONFERENCIA e locação sem
  *   fimocupacaotipo) com o cliente TITULAR — a mesma regra do raw do CRM:
  *   1ª perna da cadeia primeiro, depois a coluna ordem (onde existe), depois
- *   id_cliente. Só ids internos.
+ *   id_cliente. Só ids internos. ids_acompanhantes = os demais clientes da
+ *   mesma estadia (todas as pernas da troca), sem o titular.
  * - fechadas: das locações em curso na leitura anterior, as que já
  *   terminaram (tipo e hora do fim).
  * - status do WAL: a réplica está em dia de fato (recebido = aplicado)?
@@ -162,7 +163,12 @@ SELECT
      FROM (SELECT ev.*, r.id_estadia FROM ev LEFT JOIN raiz r ON r.loc = ev.id_apartamentostate AND ev.estado IN (${loc})) y) AS eventos,
   (SELECT COALESCE(json_agg(w ORDER BY w.id_locacao), '[]'::json) FROM (
      SELECT ab.id_apartamentostate AS id_locacao, r.id_estadia, ab.id_apartamento, t.id_cliente,
-            to_char(la.datainicialdaocupacao, ${FMT}) AS inicio
+            to_char(la.datainicialdaocupacao, ${FMT}) AS inicio,
+            ARRAY(SELECT DISTINCT x.id_cliente
+                  FROM sobe s2 JOIN col_locacaoapartamento_cliente x ON x.id_locacaoapartamento = s2.atual
+                  WHERE s2.loc = ab.id_apartamentostate AND x.id_cliente IS NOT NULL
+                    AND x.id_cliente IS DISTINCT FROM t.id_cliente
+                  ORDER BY 1) AS ids_acompanhantes
      FROM ab
      JOIN locacaoapartamento la ON la.id_apartamentostate = ab.id_apartamentostate AND la.fimocupacaotipo IS NULL
      LEFT JOIN raiz r ON r.loc = ab.id_apartamentostate
