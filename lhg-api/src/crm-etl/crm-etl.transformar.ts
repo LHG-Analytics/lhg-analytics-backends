@@ -306,14 +306,41 @@ export interface EntradaTransformar {
   pacotesReserva?: LinhaPacoteReserva[];
 }
 
+/** doc_hash (HMAC) do documento, com a chave ATUAL; sem documento válido, tudo nulo. */
+export function hashDoc(un: UnidadeCrm, chave: { id: string; segredo: string }, doc: string | null): Hash {
+  const n = normalizarDocumento(doc, un.pais);
+  return n
+    ? { doc_hash: docHash(chave.segredo, n), doc_tipo: n.tipo, doc_key_id: chave.id }
+    : { doc_hash: null, doc_tipo: null, doc_key_id: null };
+}
+
+/**
+ * A linha de raw.clientes de um cliente (a MESMA do ETL da noite e da carga
+ * sob demanda): só depende da pessoa, não da estadia.
+ */
+export function clienteRaw(
+  un: UnidadeCrm,
+  chave: { id: string; segredo: string },
+  p: Omit<LinhaPessoa, 'loc' | 'ordem'>,
+  generos?: ReadonlyMap<string, Genero>,
+): RawCliente {
+  return {
+    unidade: un.slug,
+    id_cliente: p.id_cliente,
+    id_pessoa: p.id_pessoa,
+    ...hashDoc(un, chave, p.doc),
+    tem_telefone: telefoneValido(p.celular, p.telefone1, p.telefone2),
+    tem_email: emailValido(p.email),
+    sexo: (p.sexo ?? '').trim().toUpperCase() || null,
+    ...generoDe(p.sexo, p.primeiro_nome, generos),
+    ano_nascimento: p.ano_nascimento,
+    cadastro_em: p.cadastro_em,
+  };
+}
+
 export function transformar(e: EntradaTransformar): LoteRaw {
   const un = unidadeCrm(e.tenant.slug);
-  const hash = (doc: string | null): Hash => {
-    const n = normalizarDocumento(doc, un.pais);
-    return n
-      ? { doc_hash: docHash(e.chave.segredo, n), doc_tipo: n.tipo, doc_key_id: e.chave.id }
-      : { doc_hash: null, doc_tipo: null, doc_key_id: null };
-  };
+  const hash = (doc: string | null): Hash => hashDoc(un, e.chave, doc);
 
   // Locação (qualquer perna da cadeia) → raiz da estadia.
   const raizDe = new Map<string, string>();
@@ -399,18 +426,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
         tem_telefone: temTel,
         tem_email: temEmail,
       });
-      clientes.set(p.id_cliente, {
-        unidade: un.slug,
-        id_cliente: p.id_cliente,
-        id_pessoa: p.id_pessoa,
-        ...h,
-        tem_telefone: temTel,
-        tem_email: temEmail,
-        sexo: (p.sexo ?? '').trim().toUpperCase() || null,
-        ...generoDe(p.sexo, p.primeiro_nome, e.generos),
-        ano_nascimento: p.ano_nascimento,
-        cadastro_em: p.cadastro_em,
-      });
+      clientes.set(p.id_cliente, clienteRaw(un, e.chave, p, e.generos));
     }
   }
 
