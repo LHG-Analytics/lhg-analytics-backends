@@ -62,6 +62,11 @@ describe("configuração", () => {
     assert.deepEqual([c.ativo, c.unidades], [true, ["altana", "tout"]]);
     const semPii = cfgm.lerConfigCrmEtl(env({ CRM_PII_KEYS: "" }));
     assert.match(sd.lerConfigSobDemanda(env({ CRM_SOB_DEMANDA: "true" }), semPii).motivo, /^PII desligada/);
+    // Restringe a carga (ex.: só a Tout) sem mexer na PII da noite; fora da PII não liga.
+    const soTout = sd.lerConfigSobDemanda(env({ CRM_SOB_DEMANDA: "true", CRM_SOB_DEMANDA_UNIDADES: " tout ,tout" }), etl);
+    assert.deepEqual([soTout.ativo, soTout.unidades, etl.pii.unidades], [true, ["tout"], ["altana", "tout"]]);
+    const fora = sd.lerConfigSobDemanda(env({ CRM_SOB_DEMANDA: "true", CRM_SOB_DEMANDA_UNIDADES: "liv" }), etl);
+    assert.deepEqual([fora.ativo, fora.motivo], [false, "CRM_SOB_DEMANDA_UNIDADES fora de CRM_PII_UNIDADES"]);
     const semEtl = cfgm.lerConfigCrmEtl(env({ CRM_ETL_DATABASE_URL: "" }));
     assert.match(sd.lerConfigSobDemanda(env({ CRM_SOB_DEMANDA: "true" }), semEtl).motivo, /^ETL desligado/);
   });
