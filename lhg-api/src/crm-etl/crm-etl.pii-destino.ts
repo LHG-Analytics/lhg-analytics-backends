@@ -57,6 +57,23 @@ const COLUNAS: [keyof RawClientePii, string][] = [
 
 const LOTE_SQL = 1000;
 
+/**
+ * SUBSTITUIÇÃO por lote (delete + insert na mesma transação), não upsert:
+ * ON CONFLICT … EXCLUDED exige SELECT nas colunas, e o crm_etl_lhg não lê os
+ * cifrados nem os hashes (de propósito; só unidade, id_cliente, origem_versao
+ * e key_id). O DELETE só filtra por colunas que ele lê. O MESMO SQL da PII da
+ * noite e da carga sob demanda.
+ */
+export function sqlsPii(schema: string): { apaga: string; insere: string } {
+  const tab = `"${schema}"."clientes_pii"`;
+  const cols = COLUNAS.map(([n]) => n);
+  const tipos = COLUNAS.map(([n, t]) => `${n} ${t}`).join(', ');
+  return {
+    apaga: `DELETE FROM ${tab} WHERE unidade = $1 AND id_cliente = ANY($2::bigint[])`,
+    insere: `INSERT INTO ${tab} (${cols.join(', ')}) SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos})`,
+  };
+}
+
 export class DestinoPiiPg implements DestinoPii {
   private pool: Pool;
 
@@ -119,16 +136,7 @@ export class DestinoPiiPg implements DestinoPii {
 
   async gravarLinhas(unidade: string, linhas: RawClientePii[]): Promise<void> {
     if (!linhas.length) return;
-    const cols = COLUNAS.map(([n]) => n);
-    const tipos = COLUNAS.map(([n, t]) => `${n} ${t}`).join(', ');
-    // SUBSTITUIÇÃO por lote (delete + insert na mesma transação), não upsert:
-    // ON CONFLICT … EXCLUDED exige SELECT nas colunas, e o crm_etl_lhg não lê
-    // os cifrados nem os hashes (de propósito; só unidade, id_cliente,
-    // origem_versao e key_id). O DELETE só filtra por colunas que ele lê.
-    const apaga = `DELETE FROM ${this.t('clientes_pii')} WHERE unidade = $1 AND id_cliente = ANY($2::bigint[])`;
-    const insere =
-      `INSERT INTO ${this.t('clientes_pii')} (${cols.join(', ')}) ` +
-      `SELECT ${cols.join(', ')} FROM jsonb_to_recordset($1::jsonb) AS x(${tipos})`;
+    const { apaga, insere } = sqlsPii(this.schema);
     const cli = await this.pool.connect();
     try {
       await cli.query('BEGIN');
