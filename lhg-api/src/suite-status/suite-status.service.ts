@@ -44,6 +44,7 @@ import {
   normalizarIds,
   planejar,
 } from './suite-status.regras';
+import { filaClientesNovos } from '../crm-etl/crm-etl.sob-demanda';
 import {
   ParametrosLeitura,
   SQL_TEM_ORDEM,
@@ -77,6 +78,8 @@ export class SuiteStatusService
   agora: () => Date = () => new Date();
 
   private estados = new Map<string, EstadoUnidade>();
+  /** Fila da carga sob demanda de cliente novo (trocada nos testes). */
+  fila = filaClientesNovos;
   /** Unidades cujo estado foi carregado JÁ com a coluna dos acompanhantes. */
   private acompCarregado = new Set<string>();
   private temOrdem = new Map<string, boolean>();
@@ -168,6 +171,12 @@ export class SuiteStatusService
           comAcomp
         );
         this.estados.set(unidade, anterior);
+        // Carga sob demanda: quem já estava em curso/reservado ao (re)carregar.
+        this.enfileirarClientes(
+          unidade,
+          [...anterior.emCurso.values()],
+          [...anterior.reservas.values()]
+        );
       } catch (e) {
         return this.falhou(unidade, 'destino', e);
       }
@@ -250,6 +259,8 @@ export class SuiteStatusService
     }
     // Só avança o que está em memória depois de gravado.
     this.estados.set(unidade, plano.novoEstado);
+    // Carga sob demanda (CRM_SOB_DEMANDA): os clientes que mudaram/entraram.
+    this.enfileirarClientes(unidade, plano.emCurso, plano.reservas);
     this.ultimaOk.set(unidade, agoraIso);
     if (this.falhando.delete(unidade))
       this.logger.log(`suite_status.normalizou unidade=${unidade}`);
@@ -260,6 +271,25 @@ export class SuiteStatusService
       eventos: plano.eventos.length,
       emCurso: plano.emCurso.length,
     };
+  }
+
+  /**
+   * Titulares, acompanhantes e clientes das reservas vão para a fila da carga
+   * sob demanda (só com o job ligado; quem já está no CRM é descartado lá).
+   */
+  private enfileirarClientes(
+    unidade: string,
+    emCurso: readonly {
+      id_cliente: number | null;
+      ids_acompanhantes: number[] | null;
+    }[],
+    reservas: readonly { id_cliente: number | null }[]
+  ): void {
+    if (!this.fila.ativa) return;
+    this.fila.enfileirar(unidade, [
+      ...emCurso.flatMap(e => [e.id_cliente, ...(e.ids_acompanhantes ?? [])]),
+      ...reservas.map(r => r.id_cliente),
+    ]);
   }
 
   /** Loga só na TRANSIÇÃO para falha (não a cada 30 s). */

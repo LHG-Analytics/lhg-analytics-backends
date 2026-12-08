@@ -172,8 +172,10 @@ export class DestinoSuitesPg implements DestinoSuites {
       );
       this.colunaAcomp = { tem: r.rows[0]?.tem === true, em: Date.now() };
     } catch {
-      // Na dúvida, grava como antes (só o titular): nunca quebra a coleta.
-      this.colunaAcomp = { tem: false, em: Date.now() };
+      // Falha na checagem (ex.: boot com o banco ocupado) NÃO vai para o
+      // cache: vale o último resultado conhecido (ou "sem coluna" = grava como
+      // antes) e a próxima rodada pergunta de novo.
+      return c?.tem ?? false;
     }
     return this.colunaAcomp.tem;
   }
