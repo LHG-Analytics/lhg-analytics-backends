@@ -7,8 +7,10 @@
  * - Endpoint C: GET /nps/v1/contato — o celular do hóspede, SÓ para a chave do
  *   Chat LHG (escopo 'contato'). O número nunca vai para o log.
  * - Endpoint D: POST /nps/v1/confirmar-cpf — os 3 primeiros dígitos de um CPF
- *   da estadia batem? Conferido NO BANCO; devolve só booleanos. O prefixo nunca
- *   vai para o log. NPS_CPF_MAX_ERROS erros (padrão 15) bloqueiam a raiz por
+ *   da estadia (titular ou acompanhante) batem? Conferido NO BANCO. Quando bate,
+ *   diz QUEM sem dado pessoal: pessoa_ref (opaco, estável na estadia), papel
+ *   (titular | acompanhante) e ambiguo (2+ pessoas com o prefixo → ref e papel
+ *   null). O prefixo nunca vai para o log. NPS_CPF_MAX_ERROS erros (padrão 15) bloqueiam a raiz por
  *   NPS_CPF_BLOQUEIO_S (padrão 4h).
  * - Endpoint C com finalidade=retorno_avaliacao: o botão "Falar no Chat LHG"
  *   do painel; 30 dias, X-LHG-Ator obrigatório e assinado, 10/min por chave.
@@ -19,6 +21,8 @@
  * - Endpoint G: POST /nps/v1/recentes — check-outs dos últimos minutos cuja
  *   estadia tem um CPF começando pelos 3 dígitos (a regra do D, no banco), para
  *   quem não leu o QR. Até 10 itens, sem nome e sem CPF; 20/min por unidade.
+ *   Cada item traz pessoa_ref, papel e ambiguo (a mesma regra do D).
+ * - O A também traz pessoas: quantas pessoas da estadia têm CPF aceito.
  * A, B, D, E e G não devolvem dados pessoais.
  */
 import {
@@ -116,7 +120,7 @@ export class NpsController {
     const alvo = consulta.raiz !== null ? `raiz=${consulta.raiz}` : `suite=${consulta.suite}`;
     this.logger.log(
       `nps.estadia key=${req.npsKeyId} unidade=${consulta.tenant.slug} ${alvo} ` +
-        `estado=${r?.estado ?? 'nao_encontrada'} ${Date.now() - t0}ms`,
+        `estado=${r?.estado ?? 'nao_encontrada'} pessoas=${r?.pessoas ?? 0} ${Date.now() - t0}ms`,
     );
     if (!r) throw new NotFoundException(consulta.raiz !== null ? 'raiz desconhecida' : 'suite desconhecida');
     return r;
@@ -172,7 +176,7 @@ export class NpsController {
     const r = await this.banco(() => this.nps.confirmarCpf(consulta));
     // Auditoria SEM o prefixo: chave, unidade, raiz e resultado.
     const resultado = r.ok
-      ? 'confere'
+      ? `confere papel=${r.papel ?? '-'} ambiguo=${r.ambiguo ? 'sim' : 'nao'}`
       : 'bloqueado' in r
         ? 'bloqueado'
         : 'sem_cpf' in r

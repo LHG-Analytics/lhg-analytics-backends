@@ -5,6 +5,7 @@
  * Só o Endpoint C devolve um dado pessoal (o celular), e só para o escopo
  * 'contato'; o B diz apenas se ele existe (tem_contato), calculado no banco.
  */
+import { createHash } from 'crypto';
 import { Injectable } from '@nestjs/common';
 import { TenantPoolService } from '../database/tenant-pool.service';
 import { TenantConfig } from '../tenant/tenant.interfaces';
@@ -40,10 +41,29 @@ export interface RespostaEstadia {
    * primeiros dígitos (Endpoint D). false → ir direto ao C4. Sem expor nada.
    */
   tem_cpf: boolean;
+  /** Pessoas da estadia com CPF ACEITO (a mesma base do tem_cpf: pessoas > 0 ⇔ tem_cpf). */
+  pessoas: number;
+}
+
+/**
+ * Titular = a 1ª pessoa cadastrada na 1ª perna da estadia (a regra do raw do
+ * CRM e do mosaico); as demais, acompanhante.
+ */
+export type PapelEstadia = 'titular' | 'acompanhante';
+
+/**
+ * Quem o prefixo identificou (D e G). pessoa_ref é opaco e estável para a
+ * mesma pessoa na mesma estadia; ambiguo = o prefixo bate com 2+ pessoas, e
+ * aí pessoa_ref e papel ficam null. Sem CPF nem nome.
+ */
+export interface PessoaIdentificada {
+  pessoa_ref: string | null;
+  papel: PapelEstadia | null;
+  ambiguo: boolean;
 }
 
 export type ResultadoConfirmarCpf =
-  | { ok: true }
+  | ({ ok: true } & PessoaIdentificada)
   | { ok: false; tentativas_restantes: number }
   | { ok: false; bloqueado: true; retry_after: number }
   | { ok: false; sem_cpf: true }
@@ -105,6 +125,9 @@ export interface RecenteNps {
   fim: string | null;
   /** Estado ATUAL da suíte no Automo (LIVRE, SUJO, LIMPEZA...), ou null. */
   status_suite: string | null;
+  pessoa_ref: string | null;
+  papel: PapelEstadia | null;
+  ambiguo: boolean;
 }
 
 export interface RespostaRecentes {
@@ -197,19 +220,26 @@ const cpfCtes = (raizes: string) => `
     UNION ALL
     SELECT c.raiz, l.id_apartamentostate, c.n + 1 FROM locacaoapartamento l JOIN cadeia c ON l.id_locacaoorigem = c.id
     WHERE c.n < 50
-  ), pessoas AS (
+  ), ligacoes AS (
     -- LATERAL + OFFSET 0: busca pelo índice, locação a locação. Sem isso o
     -- planejador superestima a cadeia recursiva e varre a pessoa inteira (~2 s).
-    SELECT DISTINCT c.raiz, x.id_pessoa, x.cpf
+    -- ordem via to_jsonb: a coluna não existe em todas as unidades (LIV) → null.
+    SELECT c.raiz, c.n, x.id_cliente, x.ordem, x.id_pessoa, x.cpf
     FROM cadeia c
     CROSS JOIN LATERAL (
-      SELECT pp.id_pessoa, regexp_replace(coalesce(pe.identificador, ''), '[^0-9]', '', 'g') AS cpf
+      SELECT lc.id_cliente, (to_jsonb(lc) ->> 'ordem')::int AS ordem, pp.id_pessoa,
+             regexp_replace(coalesce(pe.identificador, ''), '[^0-9]', '', 'g') AS cpf
       FROM col_locacaoapartamento_cliente lc
       JOIN pessoapapel pp ON pp.id = lc.id_cliente
       JOIN pessoa pe ON pe.id = pp.id_pessoa
       WHERE lc.id_locacaoapartamento = c.id
       OFFSET 0
     ) x
+  ), pessoas AS (
+    SELECT DISTINCT raiz, id_pessoa, cpf FROM ligacoes
+  ), titular AS (
+    -- A regra do raw do CRM (pessoas_estadia) e do mosaico: 1ª perna, ordem, id_cliente.
+    SELECT DISTINCT ON (raiz) raiz, id_pessoa FROM ligacoes ORDER BY raiz, n, ordem NULLS LAST, id_cliente
   ), validos AS (
     SELECT p.raiz, p.id_pessoa, p.cpf FROM pessoas p
     WHERE p.cpf ~ '^[0-9]{11}$' AND p.cpf !~ '^([0-9])\\1{10}$'
@@ -237,24 +267,38 @@ const cpfCtes = (raizes: string) => `
     SELECT DISTINCT a.id_pessoa FROM usos_raiz a
     JOIN usos_raiz b ON b.id_pessoa = a.id_pessoa AND a.raiz < b.raiz AND a.ini < b.fim AND b.ini < a.fim
   ), aceitos AS (
-    SELECT v.raiz, v.cpf FROM validos v WHERE v.id_pessoa NOT IN (SELECT id_pessoa FROM genericos)
+    SELECT v.raiz, v.id_pessoa, v.cpf FROM validos v WHERE v.id_pessoa NOT IN (SELECT id_pessoa FROM genericos)
   )`;
 const CPF_CTES_UMA_RAIZ = cpfCtes('SELECT $1::int AS raiz');
 
-/** tem_cpf da estadia (Endpoint A). $1 = raiz, $2 = início da busca de genéricos. */
-export const SQL_TEM_CPF = `WITH RECURSIVE ${CPF_CTES_UMA_RAIZ}
-  SELECT EXISTS (SELECT 1 FROM aceitos) AS tem_cpf`;
+/**
+ * Quem o prefixo $3 identifica na estadia `raiz` (D e G, a MESMA expressão):
+ * quantas pessoas aceitas batem e, só quando é UMA, o id interno dela e se é a
+ * titular. O CPF não sai daqui.
+ */
+const casamento = (raiz: string) => `(
+    SELECT count(*)::int AS batem,
+           CASE WHEN count(*) = 1 THEN min(ac.id_pessoa)::text END AS id_pessoa,
+           CASE WHEN count(*) = 1 THEN coalesce(bool_or(ac.id_pessoa = ti.id_pessoa), false) END AS titular
+    FROM aceitos ac LEFT JOIN titular ti ON ti.raiz = ac.raiz
+    WHERE ac.raiz = ${raiz} AND left(ac.cpf, 3) = $3::text
+  )`;
 
-/** Endpoint D: confere os 3 primeiros dígitos ($3) SÓ no banco; devolve booleanos. */
+/** tem_cpf e pessoas (com CPF aceito) da estadia (Endpoint A). $1 = raiz, $2 = início da busca de genéricos. */
+export const SQL_TEM_CPF = `WITH RECURSIVE ${CPF_CTES_UMA_RAIZ}
+  SELECT EXISTS (SELECT 1 FROM aceitos) AS tem_cpf, (SELECT count(*) FROM aceitos)::int AS pessoas`;
+
+/** Endpoint D: confere os 3 primeiros dígitos ($3) SÓ no banco; sai contagem e id interno. */
 export const SQL_CONFIRMAR_CPF = `WITH RECURSIVE ${CPF_CTES_UMA_RAIZ}
-  SELECT EXISTS (SELECT 1 FROM aceitos) AS tem_cpf,
-         EXISTS (SELECT 1 FROM aceitos WHERE left(cpf, 3) = $3::text) AS confere`;
+  SELECT EXISTS (SELECT 1 FROM aceitos) AS tem_cpf, m.batem, m.id_pessoa, m.titular
+  FROM ${casamento('$1::int')} m`;
 
 // Endpoint G: check-outs FINALIZADA desde $1 (hora local) em suítes da unidade
 // ($4), cuja ESTADIA (raiz da cadeia) tem um CPF aceito começando por $3 — a
-// regra do D, comparada só no banco. Sai só raiz, suíte, categoria, fim e o
+// regra do D, comparada só no banco. Sai só raiz, suíte, categoria, fim, o
 // estado ATUAL da suíte (a linha aberta de apartamentostatehistorico; há índice
-// em fim). Nenhum nome, CPF ou telefone sai daqui. Mais novos primeiro, até $5.
+// em fim) e quem o prefixo identificou (o casamento do D: contagem, id interno
+// e titular). Nenhum nome, CPF ou telefone sai daqui. Mais novos primeiro, até $5.
 export const SQL_RECENTES = `WITH RECURSIVE finais AS (
     SELECT la.id_apartamentostate AS ref, la.datafinaldaocupacao AS fim, a.id AS id_apartamento,
            a.numero AS suite, a.id_categoriaapartamento AS categoria_id
@@ -279,11 +323,13 @@ export const SQL_RECENTES = `WITH RECURSIVE finais AS (
     FROM apartamentostatehistorico h WHERE h.fim IS NULL
     ORDER BY h.id_apartamento, h.inicio DESC
   )
-  SELECT fr.raiz::text AS raiz, f.suite, f.categoria_id, to_char(f.fim, ${LOCAL}) AS fim, e.estado AS status_suite
+  SELECT fr.raiz::text AS raiz, f.suite, f.categoria_id, to_char(f.fim, ${LOCAL}) AS fim, e.estado AS status_suite,
+         m.batem, m.id_pessoa, m.titular
   FROM finais f
   JOIN final_raiz fr ON fr.final = f.ref
   LEFT JOIN estado_atual e ON e.id_apartamento = f.id_apartamento
-  WHERE EXISTS (SELECT 1 FROM aceitos ac WHERE ac.raiz = fr.raiz AND left(ac.cpf, 3) = $3::text)
+  CROSS JOIN LATERAL ${casamento('fr.raiz')} m
+  WHERE m.batem > 0
   ORDER BY f.fim DESC, f.ref DESC
   LIMIT $5`;
 
@@ -424,6 +470,28 @@ export const SQL_CONTATO = `
   LEFT JOIN pessoapapel pp ON pp.id = r.id_cliente
   LEFT JOIN pessoa pe ON pe.id = pp.id_pessoa`;
 
+/**
+ * pessoa_ref: opaco (16 hex) e estável para a mesma pessoa na MESMA estadia;
+ * muda de uma estadia para outra. Entra só o id interno da pessoa (nada de CPF
+ * ou nome); não dá para voltar ao id sem conhecer unidade e raiz.
+ */
+export function pessoaRef(unidade: string, raiz: string, idPessoa: string): string {
+  return createHash('sha256').update(`nps-pessoa-ref:v1:${unidade}:${raiz}:${idPessoa}`).digest('hex').slice(0, 16);
+}
+
+/** Linha do casamento (D e G) → os 3 campos da resposta. */
+export function identificada(
+  unidade: string,
+  raiz: string,
+  l: { batem: number | string | null; id_pessoa: string | null; titular: boolean | null },
+): PessoaIdentificada {
+  const batem = Number(l.batem ?? 0);
+  if (batem === 1 && l.id_pessoa) {
+    return { pessoa_ref: pessoaRef(unidade, raiz, l.id_pessoa), papel: l.titular ? 'titular' : 'acompanhante', ambiguo: false };
+  }
+  return { pessoa_ref: null, papel: null, ambiguo: batem > 1 };
+}
+
 @Injectable()
 export class NpsService {
   private suitesCache = new Map<string, { ate: number; resposta: RespostaSuites }>();
@@ -478,6 +546,7 @@ export class NpsService {
           fim: null,
           tem_reserva: false,
           tem_cpf: false,
+          pessoas: 0,
         };
       }
       estado = 'finalizada_recente';
@@ -490,7 +559,7 @@ export class NpsService {
       [loc.ref],
     );
     const raiz = cadeia?.raiz ?? loc.ref;
-    const [cpf] = await this.pool.queryWithParams<{ tem_cpf: boolean }>(slug, SQL_TEM_CPF, [
+    const [cpf] = await this.pool.queryWithParams<{ tem_cpf: boolean; pessoas: number | string | null }>(slug, SQL_TEM_CPF, [
       raiz,
       c.limiteGenericoLocal,
     ]);
@@ -503,6 +572,7 @@ export class NpsService {
       fim: deLocalAutomo(loc.fim),
       tem_reserva: !!cadeia?.tem_reserva,
       tem_cpf: !!cpf?.tem_cpf,
+      pessoas: Number(cpf?.pessoas ?? 0),
     };
   }
 
@@ -521,15 +591,16 @@ export class NpsService {
       return { ok: false, sem_estadia: true };
     }
 
-    const [r] = await this.pool.queryWithParams<{ tem_cpf: boolean; confere: boolean }>(
-      c.estadia.tenant.slug,
-      SQL_CONFIRMAR_CPF,
-      [c.estadia.raiz, c.estadia.limiteGenericoLocal, c.prefixo],
-    );
+    const [r] = await this.pool.queryWithParams<{
+      tem_cpf: boolean;
+      batem: number | string | null;
+      id_pessoa: string | null;
+      titular: boolean | null;
+    }>(c.estadia.tenant.slug, SQL_CONFIRMAR_CPF, [c.estadia.raiz, c.estadia.limiteGenericoLocal, c.prefixo]);
     if (!r?.tem_cpf) return { ok: false, sem_cpf: true };
-    if (r.confere) {
+    if (Number(r.batem ?? 0) > 0) {
       await this.tentativas.limpar(chave);
-      return { ok: true };
+      return { ok: true, ...identificada(c.estadia.tenant.slug, c.estadia.raiz, r) };
     }
     const depois = await this.tentativas.registrarErro(chave);
     return depois.bloqueado
@@ -624,6 +695,9 @@ export class NpsService {
       categoria_id: number;
       fim: string;
       status_suite: string | null;
+      batem: number | string | null;
+      id_pessoa: string | null;
+      titular: boolean | null;
     }>(c.tenant.slug, SQL_RECENTES, [
       c.desdeLocal,
       c.limiteGenericoLocal,
@@ -638,6 +712,7 @@ export class NpsService {
         categoria_id: Number(l.categoria_id),
         fim: deLocalAutomo(l.fim),
         status_suite: l.status_suite ?? null,
+        ...identificada(c.tenant.slug, l.raiz, l),
       })),
     };
   }
