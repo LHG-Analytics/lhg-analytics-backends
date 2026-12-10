@@ -70,13 +70,31 @@ function poolFalso() {
     8005: { finalizada: false, liberada: false, tipo_origem: null, celular: null, telefone1: null, telefone2: null },
     8006: { finalizada: true, liberada: true, tipo_origem: "GUIA_DE_MOTEIS", celular: "+55 11 90000-0002", telefone1: null, telefone2: null },
   };
-  // Prefixos ACEITOS por raiz (o banco já tirou inválidos e genéricos). Fictícios.
-  const cpfs = { 4990: ["123", "456"], 5002: [], 5003: [] };
+  // Pessoas com CPF ACEITO por raiz (o banco já tirou inválidos e genéricos):
+  // prefixo, id interno e se é a titular. Fictícias. Em 4990, "789" bate com 2.
+  const cpfs = {
+    4990: [
+      { p: "123", id: "71", tit: true },
+      { p: "456", id: "72", tit: false },
+      { p: "789", id: "73", tit: false },
+      { p: "789", id: "74", tit: false },
+    ],
+    5002: [],
+    5003: [],
+  };
+  // O casamento do banco (D e G): quantos batem e, se for UM, quem é.
+  const casar = (lista, prefixo) => {
+    const m = lista.filter((x) => x.p === prefixo);
+    return m.length === 1
+      ? { batem: 1, id_pessoa: m[0].id, titular: m[0].tit }
+      : { batem: m.length, id_pessoa: null, titular: null };
+  };
   // Endpoint G: check-outs recentes com os prefixos ACEITOS da estadia (fictícios).
   // 12 com "777" para testar o teto de 10; 9300 saiu antes da janela.
   const recentes = [
     { raiz: "9100", suite: 101, categoria_id: 17, fim: "2026-11-07T11:40:00.000", status_suite: "SUJO", prefixos: ["123"] },
     { raiz: "9101", suite: 102, categoria_id: 10, fim: "2026-11-07T11:20:00.000", status_suite: null, prefixos: ["123", "456"] },
+    { raiz: "9102", suite: 104, categoria_id: 10, fim: "2026-11-07T11:10:00.000", status_suite: "LIVRE", prefixos: ["555", "555"] },
     { raiz: "9300", suite: 103, categoria_id: 10, fim: "2026-11-07T10:30:00.000", status_suite: "LIVRE", prefixos: ["123"] },
     ...Array.from({ length: 12 }, (_, i) => ({
       raiz: String(9200 + i), suite: 200 + i, categoria_id: 17,
@@ -95,7 +113,8 @@ function poolFalso() {
           .filter((r) => (this.ignorarJanela || r.fim.replace("T", " ") >= desde) && r.prefixos.includes(prefixo))
           .sort((a, b) => (a.fim < b.fim ? 1 : -1))
           .slice(0, limite)
-          .map(({ prefixos, ...r }) => r);
+          // prefixos[0] é o titular; id interno = raiz + "0" + índice
+          .map(({ prefixos, ...r }) => ({ ...r, ...casar(prefixos.map((p, i) => ({ p, id: r.raiz + "0" + i, tit: i === 0 })), prefixo) }));
       }
       if (sql === svc.SQL_SUITES) {
         assert.ok(Array.isArray(params[0]) && params[0].length > 0);
@@ -114,10 +133,13 @@ function poolFalso() {
         if (params[0] === "5002") return [{ existe: true, liberada: false, ...vazio }];
         return [{ existe: false, liberada: false, ...vazio }];
       }
-      if (sql === svc.SQL_TEM_CPF) return [{ tem_cpf: (cpfs[params[0]] ?? []).length > 0 }];
+      if (sql === svc.SQL_TEM_CPF) {
+        const p = cpfs[params[0]] ?? [];
+        return [{ tem_cpf: p.length > 0, pessoas: p.length }];
+      }
       if (sql === svc.SQL_CONFIRMAR_CPF) {
         const p = cpfs[params[0]] ?? [];
-        return [{ tem_cpf: p.length > 0, confere: p.includes(params[2]) }];
+        return [{ tem_cpf: p.length > 0, ...casar(p, params[2]) }];
       }
       if (sql === svc.SQL_SUITE) {
         const id = suites[params[0]];
@@ -583,6 +605,7 @@ describe("regras (NpsService, pool falso)", () => {
       fim: null,
       tem_reserva: true,
       tem_cpf: true,
+      pessoas: 4,
     });
     assert.ok(!pool.chamadas.some((c) => c.sql === svc.SQL_ULTIMA_FINALIZADA));
     // tem_cpf procura genéricos desde 60 dias antes do agora, na hora local
@@ -597,6 +620,7 @@ describe("regras (NpsService, pool falso)", () => {
     assert.equal(dentro.fim, "2026-11-07T10:00:00-03:00");
     assert.equal(dentro.tem_reserva, false);
     assert.equal(dentro.tem_cpf, false); // estadia sem CPF aceito → o NPS vai direto ao C4
+    assert.equal(dentro.pessoas, 0);
     const fora = await servico(poolFalso()).estadia(consulta(102, 60));
     assert.deepEqual(fora, {
       unidade: "lush_ipiranga",
@@ -608,6 +632,7 @@ describe("regras (NpsService, pool falso)", () => {
       fim: null,
       tem_reserva: false,
       tem_cpf: false,
+      pessoas: 0,
     });
   });
 
@@ -675,14 +700,18 @@ describe("regras (NpsService, pool falso)", () => {
     return r.consulta;
   };
 
+  const ref = (raiz, id) => svc.pessoaRef("lush_ipiranga", raiz, id);
+  const TITULAR = { ok: true, pessoa_ref: ref("4990", "71"), papel: "titular", ambiguo: false };
+
   test("D: confere qualquer CPF aceito da estadia; 3 erros bloqueiam a RAIZ; acerto zera os erros", async () => {
     const pool = poolFalso();
     const s = servico(pool);
-    assert.deepEqual(await s.confirmarCpf(D("4990", "456")), { ok: true }); // o do acompanhante também vale
+    // o do acompanhante também vale, e a resposta diz que é acompanhante
+    assert.deepEqual(await s.confirmarCpf(D("4990", "456")), { ok: true, pessoa_ref: ref("4990", "72"), papel: "acompanhante", ambiguo: false });
     const sql = pool.chamadas.find((c) => c.sql === svc.SQL_CONFIRMAR_CPF);
     assert.deepEqual(sql.params, ["4990", "2026-09-08 12:00:00.000", "456"]);
     assert.deepEqual(await s.confirmarCpf(D("4990", "999")), { ok: false, tentativas_restantes: 2 });
-    assert.deepEqual(await s.confirmarCpf(D("4990", "123")), { ok: true }); // acerto zera
+    assert.deepEqual(await s.confirmarCpf(D("4990", "123")), TITULAR); // acerto zera
     assert.deepEqual(await s.confirmarCpf(D("4990", "999")), { ok: false, tentativas_restantes: 2 });
     assert.deepEqual(await s.confirmarCpf(D("4990", "998")), { ok: false, tentativas_restantes: 1 });
     assert.deepEqual(await s.confirmarCpf(D("4990", "997")), { ok: false, bloqueado: true, retry_after: 14400 });
@@ -690,6 +719,29 @@ describe("regras (NpsService, pool falso)", () => {
     const n = pool.chamadas.length;
     assert.deepEqual(await s.confirmarCpf(D("4990", "123")), { ok: false, bloqueado: true, retry_after: 14400 });
     assert.equal(pool.chamadas.length, n);
+  });
+
+  test("D: titular × acompanhante; prefixo de 2 pessoas → ambiguo, sem ref nem papel (e não conta erro)", async () => {
+    const s = servico(poolFalso());
+    assert.deepEqual(await s.confirmarCpf(D("4990", "123")), TITULAR);
+    assert.deepEqual(await s.confirmarCpf(D("4990", "789")), { ok: true, pessoa_ref: null, papel: null, ambiguo: true });
+    // pessoa_ref: 16 hex, estável na estadia, diferente por pessoa, por estadia e por unidade
+    const r1 = (await s.confirmarCpf(D("4990", "123"))).pessoa_ref;
+    assert.match(r1, /^[0-9a-f]{16}$/);
+    assert.equal(r1, TITULAR.pessoa_ref);
+    assert.notEqual(r1, ref("4990", "72"));
+    assert.notEqual(r1, ref("4991", "71"));
+    assert.notEqual(r1, svc.pessoaRef("tout", "4990", "71"));
+    // nenhum erro foi contado: depois de um erro ainda restam 2
+    assert.deepEqual(await s.confirmarCpf(D("4990", "999")), { ok: false, tentativas_restantes: 2 });
+  });
+
+  test("identificada(): 1 → ref+papel; 2+ → ambiguo; 0 → tudo null", () => {
+    assert.deepEqual(svc.identificada("tout", "10", { batem: "1", id_pessoa: "5", titular: false }), {
+      pessoa_ref: svc.pessoaRef("tout", "10", "5"), papel: "acompanhante", ambiguo: false,
+    });
+    assert.deepEqual(svc.identificada("tout", "10", { batem: 3, id_pessoa: null, titular: null }), { pessoa_ref: null, papel: null, ambiguo: true });
+    assert.deepEqual(svc.identificada("tout", "10", { batem: 0, id_pessoa: null, titular: null }), { pessoa_ref: null, papel: null, ambiguo: false });
   });
 
   test("D: estadia sem CPF aceito → sem_cpf (não conta tentativa); raiz que não é a da suíte atual → sem_estadia", async () => {
@@ -736,8 +788,14 @@ describe("regras (NpsService, pool falso)", () => {
     const r = await servico(pool).recentes(G("123"));
     assert.deepEqual(r, {
       itens: [
-        { locacao_raiz_ref: "9100", suite: 101, categoria_id: 17, fim: "2026-11-07T11:40:00-03:00", status_suite: "SUJO" },
-        { locacao_raiz_ref: "9101", suite: 102, categoria_id: 10, fim: "2026-11-07T11:20:00-03:00", status_suite: null },
+        {
+          locacao_raiz_ref: "9100", suite: 101, categoria_id: 17, fim: "2026-11-07T11:40:00-03:00", status_suite: "SUJO",
+          pessoa_ref: ref("9100", "910000"), papel: "titular", ambiguo: false,
+        },
+        {
+          locacao_raiz_ref: "9101", suite: 102, categoria_id: 10, fim: "2026-11-07T11:20:00-03:00", status_suite: null,
+          pessoa_ref: ref("9101", "910100"), papel: "titular", ambiguo: false,
+        },
       ],
     });
     const chamada = pool.chamadas.find((c) => c.sql === svc.SQL_RECENTES);
@@ -746,7 +804,11 @@ describe("regras (NpsService, pool falso)", () => {
     assert.equal(chamada.params[4], 10);
     // janela maior pega o check-out das 10:30; o outro CPF da mesma estadia também vale
     assert.equal((await servico(poolFalso()).recentes(G("123", 120))).itens.length, 3);
-    assert.deepEqual((await servico(poolFalso()).recentes(G("456"))).itens.map((i) => i.locacao_raiz_ref), ["9101"]);
+    const g456 = (await servico(poolFalso()).recentes(G("456"))).itens;
+    assert.deepEqual(g456.map((i) => [i.locacao_raiz_ref, i.papel, i.pessoa_ref]), [["9101", "acompanhante", ref("9101", "910101")]]);
+    // prefixo de 2 pessoas da mesma estadia: o item vem, ambiguo e sem ref
+    const g555 = (await servico(poolFalso()).recentes(G("555"))).itens;
+    assert.deepEqual(g555.map((i) => [i.locacao_raiz_ref, i.pessoa_ref, i.papel, i.ambiguo]), [["9102", null, null, true]]);
     // teto de 10, do mais novo para o mais antigo
     const muitos = (await servico(poolFalso()).recentes(G("777"))).itens;
     assert.equal(muitos.length, 10);
@@ -754,7 +816,9 @@ describe("regras (NpsService, pool falso)", () => {
     assert.ok(muitos.every((x, i) => i === 0 || muitos[i - 1].fim > x.fim));
     assert.deepEqual((await servico(poolFalso()).recentes(G("999"))).itens, []);
     // nenhum campo pessoal na resposta
-    for (const i of muitos) assert.deepEqual(Object.keys(i).sort(), ["categoria_id", "fim", "locacao_raiz_ref", "status_suite", "suite"]);
+    for (const i of muitos) {
+      assert.deepEqual(Object.keys(i).sort(), ["ambiguo", "categoria_id", "fim", "locacao_raiz_ref", "papel", "pessoa_ref", "status_suite", "suite"]);
+    }
   });
 
   test("G (SQL): a regra do CPF é a MESMA do D, o prefixo é comparado no banco e só saem referências", () => {
@@ -808,7 +872,16 @@ describe("regras (NpsService, pool falso)", () => {
       const saida = sql.slice(sql.lastIndexOf(")") + 1);
       assert.doesNotMatch(saida, /identificador|\bcpf\b/); // o CPF não está no SELECT final
     }
-    assert.match(svc.SQL_CONFIRMAR_CPF, /left\(cpf, 3\) = \$3::text\) AS confere/);
+    // D e G usam o MESMO casamento (contagem, id interno só se for UM, titular)
+    const casa = (sql) => sql.slice(sql.indexOf("SELECT count(*)::int AS batem"), sql.indexOf("WHERE ac.raiz = "));
+    assert.ok(casa(svc.SQL_CONFIRMAR_CPF).length > 50);
+    assert.equal(casa(svc.SQL_CONFIRMAR_CPF), casa(svc.SQL_RECENTES));
+    assert.match(svc.SQL_CONFIRMAR_CPF, /CASE WHEN count\(\*\) = 1 THEN min\(ac\.id_pessoa\)::text END AS id_pessoa/);
+    assert.match(svc.SQL_RECENTES, /WHERE m\.batem > 0/);
+    // titular: a regra do raw do CRM (1ª perna, ordem, id_cliente); ordem por to_jsonb (LIV não tem a coluna)
+    assert.match(svc.SQL_CONFIRMAR_CPF, /ORDER BY raiz, n, ordem NULLS LAST, id_cliente/);
+    assert.match(svc.SQL_CONFIRMAR_CPF, /to_jsonb\(lc\) ->> 'ordem'/);
+    assert.match(svc.SQL_TEM_CPF, /\(SELECT count\(\*\) FROM aceitos\)::int AS pessoas/);
     // E sem dado pessoal; F: raiz precisa ser raiz, janela por parâmetro, nome só se liberada, só nome+papel
     assert.doesNotMatch(svc.SQL_SUITES, /pessoa|now\(/i);
     assert.match(svc.SQL_SUITES, /dataexclusao IS NULL/);
@@ -959,7 +1032,9 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
     const ok = await postar({ unidade: "lush_ipiranga", raiz: "4990", prefixo3: "123" });
     assert.equal(ok.status, 200);
     assert.equal(ok.headers.get("cache-control"), "no-store");
-    assert.deepEqual(await ok.json(), { ok: true });
+    assert.deepEqual(await ok.json(), {
+      ok: true, pessoa_ref: svc.pessoaRef("lush_ipiranga", "4990", "71"), papel: "titular", ambiguo: false,
+    });
     const original = JSON.stringify({ unidade: "lush_ipiranga", raiz: "4990", prefixo3: "999" });
     const r = await postar(original.replace("999", "123"), { assinado: original });
     assert.equal(r.status, 401);
@@ -1065,6 +1140,7 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
     assert.equal(j.itens.length, 10);
     assert.deepEqual(j.itens[0], {
       locacao_raiz_ref: "9211", suite: 211, categoria_id: 17, fim: "2026-11-07T11:21:00-03:00", status_suite: "LIMPEZA",
+      pessoa_ref: svc.pessoaRef("lush_ipiranga", "9211", "921100"), papel: "titular", ambiguo: false,
     });
     assert.deepEqual((await (await postarG({ unidade: "lush_ipiranga", prefixo3: "999" })).json()), { itens: [] });
     assert.equal((await postarG({ unidade: "lush_ipiranga", prefixo3: "777" }, { id: "chat", seg: SC })).status, 403);
@@ -1089,14 +1165,14 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
 
   test("auditoria: chave, unidade e resultado no log; nenhum segredo, assinatura ou TELEFONE", () => {
     const tudo = logs.join("\n");
-    assert.match(tudo, /nps\.estadia key=k1 unidade=lush_ipiranga suite=101 estado=ativa/);
+    assert.match(tudo, /nps\.estadia key=k1 unidade=lush_ipiranga suite=101 estado=ativa pessoas=4 /);
     assert.match(tudo, /nps\.estadia key=k1 unidade=lush_ipiranga raiz=4990 estado=ativa/);
     assert.match(tudo, /nps\.checkouts key=k1 unidade=lush_ipiranga itens=\d+/);
     assert.match(tudo, /nps\.contato key=chat unidade=lush_ipiranga locacao=8001 resultado=entregue/);
     assert.match(tudo, /nps\.contato key=chat unidade=lush_ipiranga locacao=8004 resultado=fora_da_janela/);
     assert.match(tudo, /nps\.recusado motivo=escopo key=k1 rota=contato/);
     assert.match(tudo, /nps\.recusado motivo=assinatura key=k1/);
-    assert.match(tudo, /nps\.confirmar_cpf key=k1 unidade=lush_ipiranga raiz=4990 resultado=confere/);
+    assert.match(tudo, /nps\.confirmar_cpf key=k1 unidade=lush_ipiranga raiz=4990 resultado=confere papel=titular ambiguo=nao/);
     assert.match(tudo, /nps\.confirmar_cpf key=k1 unidade=lush_ipiranga raiz=4990 resultado=nao_confere restantes=1/);
     assert.match(tudo, /nps\.confirmar_cpf key=k1 unidade=lush_ipiranga raiz=4990 resultado=bloqueado/);
     assert.match(tudo, /nps\.confirmar_cpf key=k1 unidade=lush_ipiranga raiz=5003 resultado=sem_cpf/);
