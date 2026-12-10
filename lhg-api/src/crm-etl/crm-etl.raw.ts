@@ -17,6 +17,12 @@ export interface Coluna {
   nulo?: boolean;
   /** upsert: não troca um valor existente por NULL (ex.: reserva lida pela data, antes da estadia). */
   manterSeNulo?: boolean;
+  /**
+   * Coluna criada depois pela migration do CRM: se ainda não existir no
+   * destino, o job grava a tabela SEM ela (não falha). Assim o deploy do job
+   * não depende da ordem em relação à migration.
+   */
+  opcional?: boolean;
 }
 
 export interface TabelaRaw {
@@ -33,6 +39,8 @@ export interface TabelaRaw {
 }
 
 const c = (nome: string, tipo: string, nulo = false, manterSeNulo = false): Coluna => ({ nome, tipo, nulo, manterSeNulo });
+/** Coluna nova (nula, opcional no destino até a migration do CRM). */
+const nova = (nome: string, tipo: string): Coluna => ({ nome, tipo, nulo: true, opcional: true });
 const hash = [c('doc_hash', 'text', true), c('doc_tipo', 'text', true), c('doc_key_id', 'text', true)];
 
 export const TABELAS_RAW: Record<
@@ -169,6 +177,9 @@ export const TABELAS_RAW: Record<
       c('antecedencia_dias', 'integer', true),
       c('programada_guia', 'boolean'), // Guia agendado (GUIA_SCHEDULED) × imediato (GUIA_GO)
       c('valor_pago_site', 'numeric(15,2)', true), // site: valor PAGO (lançamento RESERVA "cabeça")
+      nova('desconto_reserva', 'numeric(15,2)'), // R$; desconto_reserva / valor = % do cupom do site
+      nova('categoria_reservada_id', 'integer'), // categoria da reserva ou, sem ela, a ATUAL da suíte reservada
+      nova('categoria_reservada', 'text'), // categoriaapartamento.descricao
       ...hash,
     ],
   },

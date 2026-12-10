@@ -126,8 +126,12 @@ WHERE vl.id_locacaoapartamento = ANY($1::int[])
 ORDER BY vl.id_locacaoapartamento, sei.id`;
 
 /**
- * Reservas: as ligadas às locações $1 e as com início na janela ($2 ≤ início < $3),
- * para pegar também canceladas e no-show (que não viram locação).
+ * Reservas: as ligadas às locações $1, as com início na janela ($2 ≤ início < $3),
+ * para pegar também canceladas e no-show (que não viram locação), e as CRIADAS
+ * na janela ($2 ≤ dataatendimento < $3), para as futuras entrarem antes do check-in.
+ * desconto_reserva em R$ (no site, desconto / valorcontratado = % do cupom).
+ * Categoria reservada: a da reserva (id_categoriareserva, quase sempre vazia) ou
+ * a ATUAL da suíte reservada.
  * programada_guia e valor_pago_site seguem o dashboard de Reservas
  * (bookings-canais.sql.ts): Guia agendado × imediato e, no site (origem 4), o
  * valor PAGO = lançamento RESERVA "cabeça" (sem id_contapagarreceber).
@@ -146,15 +150,21 @@ SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_clie
          SELECT SUM(nl.valor) FROM novo_lancamento nl
          WHERE nl.id_originado = r.id AND nl.tipolancamento = 'RESERVA'
            AND nl.id_contapagarreceber IS NULL AND nl.dataexclusao IS NULL
-       )::numeric(15,2)::text END AS valor_pago_site
+       )::numeric(15,2)::text END AS valor_pago_site,
+       r.desconto_reserva::numeric(15,2)::text AS desconto_reserva,
+       cr.id AS categoria_reservada_id, cr.descricao AS categoria_reservada
 FROM reserva r
 LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
+LEFT JOIN apartamento ar ON ar.id = r.id_apartamentoreserva
+LEFT JOIN categoriaapartamento cr ON cr.id = COALESCE(r.id_categoriareserva, ar.id_categoriaapartamento)
 LEFT JOIN pessoapapel pp ON pp.id = r.id_cliente
 LEFT JOIN pessoa p ON p.id = pp.id_pessoa
 WHERE r.id IN (
   SELECT id FROM reserva WHERE id_locacaoapartamento = ANY($1::int[])
   UNION
   SELECT id FROM reserva WHERE datainicio >= $2::timestamp AND datainicio < $3::timestamp
+  UNION
+  SELECT id FROM reserva WHERE dataatendimento >= $2::timestamp AND dataatendimento < $3::timestamp
 )
 ORDER BY r.id`;
 

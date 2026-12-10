@@ -101,6 +101,9 @@ export interface LinhaReserva {
   doc: string | null;
   programada_guia: boolean;
   valor_pago_site: string | null;
+  desconto_reserva?: string | null;
+  categoria_reservada_id?: number | null;
+  categoria_reservada?: string | null;
 }
 
 // ── Linhas do raw ──────────────────────────────────────────────────────────
@@ -224,6 +227,11 @@ export interface RawReserva extends Hash {
   programada_guia: boolean;
   /** Site (origem 4): valor PAGO, como no dashboard de Reservas; nulo nos outros canais. */
   valor_pago_site: string | null;
+  /** Desconto da reserva em R$ (no site, desconto / valor = % do cupom). */
+  desconto_reserva: string | null;
+  /** Categoria reservada: a da reserva ou, sem ela, a ATUAL da suíte reservada. */
+  categoria_reservada_id: number | null;
+  categoria_reservada: string | null;
 }
 /** Conferência por dia comercial: o CRM recalcula das próprias tabelas e compara. */
 export interface ChecksumDia {
@@ -456,6 +464,9 @@ export function transformar(e: EntradaTransformar): LoteRaw {
         criada && inicio ? inicio.clone().startOf('day').diff(criada.clone().startOf('day'), 'days') : null,
       programada_guia: !!r.programada_guia,
       valor_pago_site: r.valor_pago_site ?? null,
+      desconto_reserva: r.desconto_reserva ?? null,
+      categoria_reservada_id: r.categoria_reservada_id ?? null,
+      categoria_reservada: r.categoria_reservada ?? null,
       ...hash(r.doc),
     });
   }
