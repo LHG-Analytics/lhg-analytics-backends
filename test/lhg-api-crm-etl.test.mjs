@@ -766,6 +766,77 @@ describe("reservas: desconto, categoria reservada e futuras (contrato 09/12)", (
   });
 });
 
+describe("reservas: cupom_codigo da etiqueta [CUPOM:XXX] (F2 das campanhas)", () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+
+  test("SQL extrai SÓ o código na réplica; a observação não sai como coluna", () => {
+    const sql = sqlm.SQL_RESERVAS;
+    assert.equal(sqlm.CUPOM_REGEX_SQL, String.raw`(?i)^\s*\[CUPOM:\s*([A-Za-z0-9_-]{2,40})\s*\]`);
+    assert.ok(sql.includes(`upper(substring(r.observacao from '${sqlm.CUPOM_REGEX_SQL}')) AS cupom_codigo`));
+    // observacao só aparece dentro do substring (nunca como coluna da saída)
+    assert.equal((sql.match(/observacao/g) ?? []).length, 1);
+    assert.ok(!sqlm.CUPOM_REGEX_SQL.includes("'"));
+  });
+
+  test("cupomCodigo(): só o formato do contrato passa, em maiúsculas; o resto vira null", () => {
+    assert.equal(tr.cupomCodigo("CONVITE40LAPA"), "CONVITE40LAPA");
+    assert.equal(tr.cupomCodigo(" black40off "), "BLACK40OFF");
+    assert.equal(tr.cupomCodigo("SYS_20-X"), "SYS_20-X");
+    for (const v of [null, undefined, "", "A", "X".repeat(41), "COM ESPACO", "ÁCENTO", "texto livre: 11 99999-0000"]) {
+      assert.equal(tr.cupomCodigo(v), null, String(v));
+    }
+  });
+
+  test("transformar repassa o código; sem etiqueta ou fora do padrão → null", () => {
+    const ent = entrada(cpfGerado(), cpfGerado());
+    ent.reservas[0] = { ...ent.reservas[0], cupom_codigo: "convite40lapa" };
+    ent.reservas[1] = { ...ent.reservas[1], cupom_codigo: "nao é um código" };
+    const lote = tr.transformar(ent);
+    const r = (id) => lote.reservas.find((x) => x.id_reserva === id);
+    assert.equal(r("70").cupom_codigo, "CONVITE40LAPA");
+    assert.equal(r("71").cupom_codigo, null);
+    assert.equal(tr.transformar(entrada(cpfGerado(), cpfGerado())).reservas[0].cupom_codigo, null); // linha antiga sem o campo
+  });
+
+  test("a coluna é OPCIONAL (nula) no contrato: sem ela no destino, o ETL não manda o campo", () => {
+    const [col] = raw.TABELAS_RAW.reservas.colunas.filter((c) => c.nome === "cupom_codigo");
+    assert.deepEqual([col.tipo, col.nulo, col.opcional], ["text", true, true]);
+    assert.match(raw.ddlRaw("raw"), /cupom_codigo text/);
+    const t = { ...raw.TABELAS_RAW.reservas };
+    assert.ok(!dst.semAusentes(t, new Set(["cupom_codigo"])).colunas.some((c) => c.nome === "cupom_codigo"));
+  });
+});
+
+describe("cupom_codigo: a regex no Postgres de verdade (textos SINTÉTICOS)", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+  test("casa só no início, sem diferenciar maiúsculas, e devolve só o código", async () => {
+    const pg = require("pg");
+    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    const casos = [
+      ["[CUPOM:CONVITE40LAPA] chegaremos tarde", "CONVITE40LAPA"],
+      ["  [cupom: black40off ] obs", "BLACK40OFF"],
+      ["[Cupom:sys_20-x]", "SYS_20-X"],
+      ["[CUPOM:OK1][CUPOM:OK2]", "OK1"],
+      ["obs antes [CUPOM:NOINICIO]", null],
+      ["[CUPOM:A]", null],
+      ["[CUPOM:COM ESPACO]", null],
+      ["[CUPOM:ÁCENTO]", null],
+      [`[CUPOM:${"X".repeat(41)}]`, null],
+      ["", null],
+      [null, null],
+    ];
+    try {
+      for (const [texto, esperado] of casos) {
+        const { rows } = await c.query(`SELECT upper(substring($1::text from '${sqlm.CUPOM_REGEX_SQL}')) AS c`, [texto]);
+        assert.equal(rows[0].c, esperado, String(texto));
+      }
+    } finally {
+      await c.end();
+    }
+  });
+});
+
 describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
   const schema = `crm_raw_res_${crypto.randomBytes(4).toString("hex")}`;
   let pg, c, d;
@@ -782,7 +853,7 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     for (const n of ["desconto_reserva", "valor_deposito", "categoria_reservada_id", "categoria_reservada"]) await c.query(`ALTER TABLE ${schema}.reservas DROP COLUMN ${n}`);
     d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
     const e = entrada(cpfGerado(), cpfGerado());
-    e.reservas[0] = { ...e.reservas[0], desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA" };
+    e.reservas[0] = { ...e.reservas[0], desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", cupom_codigo: "Convite40Lapa" };
     await d.gravar(exec(), tr.transformar(e)); // não falha
     assert.equal((await d.colunasAusentes("reservas")).length, 4);
     await c.query(`ALTER TABLE ${schema}.reservas ADD COLUMN desconto_reserva numeric(15,2), ADD COLUMN valor_deposito numeric(15,2), ADD COLUMN categoria_reservada_id integer, ADD COLUMN categoria_reservada text`);
@@ -790,8 +861,8 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     const antes = (await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n;
     const n = await d.gravarReservas("lush_ipiranga", tr.transformar(e).reservas);
     assert.equal(n, 2);
-    const [r] = (await c.query(`SELECT desconto_reserva::text, valor_deposito::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
-    assert.deepEqual(r, { desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
+    const [r] = (await c.query(`SELECT desconto_reserva::text, valor_deposito::text, categoria_reservada_id, categoria_reservada, id_estadia::text, cupom_codigo FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
+    assert.deepEqual(r, { desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001", cupom_codigo: "CONVITE40LAPA" });
     assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
   });
 });

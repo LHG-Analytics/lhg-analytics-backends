@@ -133,10 +133,19 @@ ORDER BY vl.id_locacaoapartamento, sei.id`;
  * desconto / (valor_deposito + desconto); o valorcontratado NÃO inclui o pacote.
  * Categoria reservada: a da reserva (id_categoriareserva, quase sempre vazia) ou
  * a ATUAL da suíte reservada.
+ * cupom_codigo: SÓ o código da etiqueta [CUPOM:XXX] que o site grava no INÍCIO
+ * da observação, em maiúsculas; sem etiqueta (ou fora do padrão), NULL. A
+ * extração é feita aqui, na réplica: o texto da observação nunca sai do Automo.
  * programada_guia e valor_pago_site seguem o dashboard de Reservas
  * (bookings-canais.sql.ts): Guia agendado × imediato e, no site (origem 4), o
  * valor PAGO = lançamento RESERVA "cabeça" (sem id_contapagarreceber).
  */
+/**
+ * Etiqueta do cupom do site no início de reserva.observacao (sem diferenciar
+ * maiúsculas): o grupo 1 é o código. Contrato com o LHG CRM (F2 das campanhas).
+ */
+export const CUPOM_REGEX_SQL = String.raw`(?i)^\s*\[CUPOM:\s*([A-Za-z0-9_-]{2,40})\s*\]`;
+
 export const SQL_RESERVAS = `
 SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_cliente::text AS id_cliente,
        o.tipo_origem AS canal,
@@ -154,6 +163,7 @@ SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_clie
        )::numeric(15,2)::text END AS valor_pago_site,
        r.desconto_reserva::numeric(15,2)::text AS desconto_reserva,
        r.valor_deposito::numeric(15,2)::text AS valor_deposito,
+       upper(substring(r.observacao from '${CUPOM_REGEX_SQL}')) AS cupom_codigo,
        cr.id AS categoria_reservada_id, cr.descricao AS categoria_reservada
 FROM reserva r
 LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
