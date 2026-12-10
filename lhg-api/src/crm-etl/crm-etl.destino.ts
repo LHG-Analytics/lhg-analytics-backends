@@ -26,6 +26,13 @@ export interface DestinoCrm {
   /** `ate` da última execução ok da unidade (hora local), ou null se nunca rodou. */
   marcaDagua(unidade: string): Promise<string | null>;
   gravar(exec: ExecucaoEtl, lote: LoteRaw): Promise<Contagens>;
+  /**
+   * Recarga SÓ de raw.reservas (upsert), sem linha em etl_runs: não mexe na
+   * marca d'água nem dispara o recálculo do CRM. Mesma trava da unidade.
+   */
+  gravarReservas(unidade: string, reservas: LoteRaw['reservas']): Promise<number>;
+  /** Colunas OPCIONAIS da tabela que ainda não existem no destino. */
+  colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]>;
   registrarErro(exec: ExecucaoEtl, erro: string): Promise<void>;
   fechar(): Promise<void>;
 }
@@ -41,6 +48,11 @@ export const contar = (lote: LoteRaw): Contagens => ({
 });
 
 const LOTE_SQL = 1000;
+
+/** A tabela só com as colunas que existem no destino (as opcionais ausentes saem). */
+export function semAusentes(t: TabelaRaw, ausentes: ReadonlySet<string>): TabelaRaw {
+  return ausentes.size ? { ...t, colunas: t.colunas.filter((c) => !ausentes.has(c.nome)) } : t;
+}
 
 /**
  * Conexão com o CRM. Com o certificado raiz (CRM_ETL_DB_CA), o servidor é
@@ -106,6 +118,44 @@ export class DestinoPg implements DestinoCrm {
     return sqlUpsertRaw(this.schema, t);
   }
 
+  /** Opcionais da tabela que faltam no destino (information_schema: barato; nada se não houver opcionais). */
+  private async ausentes(cli: { query: Pool['query'] }, t: TabelaRaw): Promise<Set<string>> {
+    const opc = t.colunas.filter((c) => c.opcional).map((c) => c.nome);
+    if (!opc.length) return new Set();
+    const r = await cli.query(
+      `SELECT column_name FROM information_schema.columns ` +
+        `WHERE table_schema = $1 AND table_name = $2 AND column_name = ANY($3::text[])`,
+      [this.schema, t.nome, opc],
+    );
+    const tem = new Set(r.rows.map((x: { column_name: string }) => x.column_name));
+    return new Set(opc.filter((n) => !tem.has(n)));
+  }
+
+  async colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]> {
+    return [...(await this.ausentes(this.pool, TABELAS_RAW[tabela]))];
+  }
+
+  async gravarReservas(unidade: string, reservas: LoteRaw['reservas']): Promise<number> {
+    const cli = await this.pool.connect();
+    try {
+      await cli.query('BEGIN');
+      const trava = await cli.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok', [`crm_etl:${unidade}`]);
+      if (!trava.rows[0]?.ok) throw new Error('crm_etl: outra gravação da unidade em andamento');
+      const t = TABELAS_RAW.reservas;
+      const sql = this.sqlUpsert(semAusentes(t, await this.ausentes(cli, t)));
+      for (let i = 0; i < reservas.length; i += LOTE_SQL) {
+        await cli.query(sql, [JSON.stringify(reservas.slice(i, i + LOTE_SQL))]);
+      }
+      await cli.query('COMMIT');
+      return reservas.length;
+    } catch (e) {
+      await cli.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      cli.release();
+    }
+  }
+
   /** A tabela existe no schema de destino? (to_regclass: barato, sem erro se não existir) */
   private async existe(cli: { query: Pool['query'] }, nome: string): Promise<boolean> {
     const r = await cli.query('SELECT to_regclass($1) IS NOT NULL AS ok', [`${this.schema}.${nome}`]);
@@ -139,7 +189,8 @@ export class DestinoPg implements DestinoCrm {
             lote.idsReservasComPacotes,
           ]);
         }
-        const sql = this.sqlUpsert(t);
+        // Coluna nova ainda não criada pela migration do CRM: grava sem ela.
+        const sql = this.sqlUpsert(semAusentes(t, await this.ausentes(cli, t)));
         for (let i = 0; i < linhas.length; i += LOTE_SQL) {
           await cli.query(sql, [JSON.stringify(linhas.slice(i, i + LOTE_SQL))]);
         }
@@ -195,6 +246,8 @@ export class DestinoMemoria implements DestinoCrm {
   readonly runs: RunMemoria[] = [];
   /** Para testar a atomicidade: falha a gravação da tabela com este nome. */
   falharEm: string | null = null;
+  /** Colunas opcionais "ainda não criadas" no destino (simula a migration pendente). */
+  semColunas = new Set<string>();
 
   linhas(nome: string): Record<string, unknown>[] {
     return [...(this.tabelas.get(nome)?.values() ?? [])];
@@ -220,19 +273,37 @@ export class DestinoMemoria implements DestinoCrm {
         const rs = new Set(lote.idsReservasComPacotes);
         for (const [chave, l] of tab) if (l.unidade === exec.unidade && rs.has(l.id_reserva as string)) tab.delete(chave);
       }
-      for (const linha of lote[k] as unknown as Record<string, unknown>[]) {
-        const chave = t.chave.map((c) => String(linha[c])).join('|');
-        const antes = tab.get(chave);
-        const nova = { ...linha };
-        if (antes) for (const c of t.colunas) if (c.manterSeNulo && nova[c.nome] == null) nova[c.nome] = antes[c.nome];
-        tab.set(chave, nova);
-      }
+      this.upsertMem(tab, t, lote[k] as unknown as Record<string, unknown>[]);
       copia.set(t.nome, tab);
     }
     for (const [k, v] of copia) this.tabelas.set(k, v);
     const contagens = contar(lote);
     this.runs.push({ ...exec, status: 'ok', contagens, checksums: lote.checksums });
     return contagens;
+  }
+
+  private upsertMem(tab: Map<string, Record<string, unknown>>, t: TabelaRaw, linhas: Record<string, unknown>[]) {
+    const ausentes = t.colunas.filter((c) => c.opcional && this.semColunas.has(c.nome)).map((c) => c.nome);
+    for (const linha of linhas) {
+      const chave = t.chave.map((c) => String(linha[c])).join('|');
+      const antes = tab.get(chave);
+      const nova = { ...linha };
+      for (const n of ausentes) delete nova[n];
+      if (antes) for (const c of t.colunas) if (c.manterSeNulo && nova[c.nome] == null) nova[c.nome] = antes[c.nome];
+      tab.set(chave, nova);
+    }
+  }
+
+  async gravarReservas(_unidade: string, reservas: LoteRaw['reservas']): Promise<number> {
+    const t = TABELAS_RAW.reservas;
+    const tab = this.tabelas.get(t.nome) ?? new Map<string, Record<string, unknown>>();
+    this.upsertMem(tab, t, reservas as unknown as Record<string, unknown>[]);
+    this.tabelas.set(t.nome, tab);
+    return reservas.length;
+  }
+
+  async colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]> {
+    return TABELAS_RAW[tabela].colunas.filter((c) => c.opcional && this.semColunas.has(c.nome)).map((c) => c.nome);
   }
 
   async registrarErro(exec: ExecucaoEtl, erro: string): Promise<void> {

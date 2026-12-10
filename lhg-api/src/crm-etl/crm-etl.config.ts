@@ -12,6 +12,9 @@
  *   CRM_ETL_BACKFILL_DESDE   início do histórico (padrão 2024-01-01)
  *   CRM_ETL_JANELA           horário em que o job roda, hora de São Paulo (padrão 02-06)
  *   CRM_ETL_REPROCESSAR_DIAS cada execução relê estes dias antes da marca d'água (padrão 7)
+ *   CRM_ETL_RECARGA_RESERVAS_DESDE  opcional (YYYY-MM-DD): na janela, relê SÓ raw.reservas criadas ou
+ *                            com início desde esta data, uma vez por processo e unidade, sem linha em
+ *                            etl_runs (não mexe na marca d'água). Para colunas novas; depois, remover.
  *   CRM_ETL_DB_CA            certificado raiz do Supabase (prod-ca-2021.crt), em PEM — com "\n"
  *                            no lugar das quebras de linha, ou em base64. Com ele, a conexão com o
  *                            CRM VERIFICA o certificado do servidor; sem ele, só criptografa.
@@ -40,6 +43,8 @@ export interface CrmEtlConfig {
   /** [início, fim) em horas de São Paulo; o fim pode passar da meia-noite (ex.: 22-04). */
   janela: [number, number];
   reprocessarDias: number;
+  /** Recarga só de raw.reservas desde esta data (YYYY-MM-DD); null = não há (inválida também não liga). */
+  recargaReservasDesde: string | null;
   /** Certificado raiz (PEM) para verificar o servidor do CRM; null = só criptografa. */
   ca: string | null;
   /** Identidade cifrada (raw.clientes_pii): chave AES e unidades; null = PII desligada. */
@@ -78,6 +83,9 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
   const backfillDesde = (env.CRM_ETL_BACKFILL_DESDE ?? '2024-01-01').trim();
   const [ji, jf] = (env.CRM_ETL_JANELA ?? '02-06').split('-').map((s) => Number(s));
   const reprocessarDias = Number(env.CRM_ETL_REPROCESSAR_DIAS ?? 7);
+  const recarga = (env.CRM_ETL_RECARGA_RESERVAS_DESDE ?? '').trim();
+  // Inválida não desliga o ETL: só a recarga fica de fora.
+  const recargaReservasDesde = /^\d{4}-\d{2}-\d{2}$/.test(recarga) ? recarga : null;
   const ca = lerCa(env.CRM_ETL_DB_CA);
 
   let motivo: string | null = null;
@@ -114,6 +122,7 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
     backfillDesde,
     janela: [ji, jf],
     reprocessarDias,
+    recargaReservasDesde,
     ca: ca === 'invalida' ? null : ca,
     pii: piiMotivo === null && chavePii && chavePii !== 'invalida' ? { chave: chavePii, unidades: unidadesPii } : null,
     piiMotivo,
