@@ -105,6 +105,7 @@ export interface LinhaReserva {
   valor_deposito?: string | null;
   categoria_reservada_id?: number | null;
   categoria_reservada?: string | null;
+  cupom_codigo?: string | null;
 }
 
 // ── Linhas do raw ──────────────────────────────────────────────────────────
@@ -235,6 +236,8 @@ export interface RawReserva extends Hash {
   /** Categoria reservada: a da reserva ou, sem ela, a ATUAL da suíte reservada. */
   categoria_reservada_id: number | null;
   categoria_reservada: string | null;
+  /** Código do cupom do site ([CUPOM:XXX] na observação), em maiúsculas; null sem etiqueta. */
+  cupom_codigo: string | null;
 }
 /** Conferência por dia comercial: o CRM recalcula das próprias tabelas e compara. */
 export interface ChecksumDia {
@@ -347,6 +350,16 @@ export function clienteRaw(
     ano_nascimento: p.ano_nascimento,
     cadastro_em: p.cadastro_em,
   };
+}
+
+/**
+ * Segunda trava do cupom (a primeira é a regex no SQL da réplica): só passa um
+ * código no formato do contrato, em maiúsculas. Qualquer outra coisa vira null,
+ * para nenhum texto livre da observação chegar ao CRM.
+ */
+export function cupomCodigo(v: string | null | undefined): string | null {
+  const c = typeof v === 'string' ? v.trim().toUpperCase() : '';
+  return /^[A-Z0-9_-]{2,40}$/.test(c) ? c : null;
 }
 
 export function transformar(e: EntradaTransformar): LoteRaw {
@@ -471,6 +484,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       valor_deposito: r.valor_deposito ?? null,
       categoria_reservada_id: r.categoria_reservada_id ?? null,
       categoria_reservada: r.categoria_reservada ?? null,
+      cupom_codigo: cupomCodigo(r.cupom_codigo),
       ...hash(r.doc),
     });
   }

@@ -183,6 +183,9 @@ export const TABELAS_RAW: Record<
       nova('valor_deposito', 'numeric(15,2)'),
       nova('categoria_reservada_id', 'integer'), // categoria da reserva ou, sem ela, a ATUAL da suíte reservada
       nova('categoria_reservada', 'text'), // categoriaapartamento.descricao
+      // Código do cupom do site ([CUPOM:XXX] no início da observação), em maiúsculas.
+      // Só o código: o texto da observação não sai do Automo.
+      nova('cupom_codigo', 'text'),
       ...hash,
     ],
   },
