@@ -348,6 +348,7 @@ export const SQL_SUITES = `
 // de $2 (180 dias); fora disso, o nome nem é lido. Papel: com reserva na
 // cadeia, o cliente da reserva é 'reserva' e os demais 'acompanhante'; sem
 // reserva (balcão), todos 'hospede' (a coluna ordem NÃO indica o titular).
+// ordem via to_jsonb: a coluna não existe no LIV (lá vira null e o F não quebra).
 export const SQL_HOSPEDE = `
   WITH RECURSIVE cadeia AS (
     SELECT id_apartamentostate AS id, 0 AS n FROM locacaoapartamento
@@ -366,7 +367,7 @@ export const SQL_HOSPEDE = `
     JOIN pessoapapel pp ON pp.id = r.id_cliente
   ), todas AS (
     SELECT id_pessoa, min(ordem) AS ordem FROM (
-      SELECT pp.id_pessoa, lc.ordem FROM cadeia c
+      SELECT pp.id_pessoa, (to_jsonb(lc) ->> 'ordem')::int AS ordem FROM cadeia c
       JOIN col_locacaoapartamento_cliente lc ON lc.id_locacaoapartamento = c.id
       JOIN pessoapapel pp ON pp.id = lc.id_cliente
       UNION ALL
