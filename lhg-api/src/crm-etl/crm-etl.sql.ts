@@ -129,7 +129,8 @@ ORDER BY vl.id_locacaoapartamento, sei.id`;
  * Reservas: as ligadas às locações $1, as com início na janela ($2 ≤ início < $3),
  * para pegar também canceladas e no-show (que não viram locação), e as CRIADAS
  * na janela ($2 ≤ dataatendimento < $3), para as futuras entrarem antes do check-in.
- * desconto_reserva em R$ (no site, desconto / valorcontratado = % do cupom).
+ * desconto_reserva e valor_deposito em R$: o % do cupom do site é
+ * desconto / (valor_deposito + desconto); o valorcontratado NÃO inclui o pacote.
  * Categoria reservada: a da reserva (id_categoriareserva, quase sempre vazia) ou
  * a ATUAL da suíte reservada.
  * programada_guia e valor_pago_site seguem o dashboard de Reservas
@@ -152,6 +153,7 @@ SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_clie
            AND nl.id_contapagarreceber IS NULL AND nl.dataexclusao IS NULL
        )::numeric(15,2)::text END AS valor_pago_site,
        r.desconto_reserva::numeric(15,2)::text AS desconto_reserva,
+       r.valor_deposito::numeric(15,2)::text AS valor_deposito,
        cr.id AS categoria_reservada_id, cr.descricao AS categoria_reservada
 FROM reserva r
 LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
