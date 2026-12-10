@@ -691,27 +691,28 @@ describe("destino Pg: reservas_pacotes", { skip: !process.env.TEST_DATABASE_URL 
 
 describe("reservas: desconto, categoria reservada e futuras (contrato 09/12)", () => {
   const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
-  const NOVAS = ["desconto_reserva", "categoria_reservada_id", "categoria_reservada"];
+  const NOVAS = ["desconto_reserva", "valor_deposito", "categoria_reservada_id", "categoria_reservada"];
 
   test("SQL lê o desconto, a categoria (da reserva ou da suíte reservada) e as CRIADAS na janela", () => {
     const sql = sqlm.SQL_RESERVAS;
     assert.match(sql, /r\.desconto_reserva::numeric\(15,2\)::text AS desconto_reserva/);
+    assert.match(sql, /r\.valor_deposito::numeric\(15,2\)::text AS valor_deposito/);
     assert.match(sql, /COALESCE\(r\.id_categoriareserva, ar\.id_categoriaapartamento\)/);
     assert.match(sql, /dataatendimento >= \$2::timestamp AND dataatendimento < \$3::timestamp/);
   });
 
   test("transformar repassa os 3 campos; linha antiga sem eles fica nula", () => {
     const ent = entrada(cpfGerado(), cpfGerado());
-    ent.reservas[0] = { ...ent.reservas[0], desconto_reserva: "120.00", categoria_reservada_id: 9, categoria_reservada: "SUITE PISCINA" };
+    ent.reservas[0] = { ...ent.reservas[0], desconto_reserva: "120.00", valor_deposito: "480.00", categoria_reservada_id: 9, categoria_reservada: "SUITE PISCINA" };
     const lote = tr.transformar(ent);
     const r = (id) => lote.reservas.find((x) => x.id_reserva === id);
-    assert.deepEqual([r("70").desconto_reserva, r("70").categoria_reservada_id, r("70").categoria_reservada], ["120.00", 9, "SUITE PISCINA"]);
-    assert.deepEqual([r("71").desconto_reserva, r("71").categoria_reservada_id, r("71").categoria_reservada], [null, null, null]);
+    assert.deepEqual([r("70").desconto_reserva, r("70").valor_deposito, r("70").categoria_reservada_id, r("70").categoria_reservada], ["120.00", "480.00", 9, "SUITE PISCINA"]);
+    assert.deepEqual([r("71").desconto_reserva, r("71").valor_deposito, r("71").categoria_reservada_id, r("71").categoria_reservada], [null, null, null, null]);
   });
 
-  test("as 3 colunas são OPCIONAIS (nulas) no contrato", () => {
+  test("as 4 colunas são OPCIONAIS (nulas) no contrato", () => {
     const cols = raw.TABELAS_RAW.reservas.colunas.filter((c) => NOVAS.includes(c.nome));
-    assert.equal(cols.length, 3);
+    assert.equal(cols.length, 4);
     assert.ok(cols.every((c) => c.opcional && c.nulo));
     assert.match(raw.ddlRaw("raw"), /desconto_reserva numeric\(15,2\),/);
   });
@@ -778,19 +779,19 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
     await c.connect();
     await c.query(raw.ddlRaw(schema));
-    for (const n of ["desconto_reserva", "categoria_reservada_id", "categoria_reservada"]) await c.query(`ALTER TABLE ${schema}.reservas DROP COLUMN ${n}`);
+    for (const n of ["desconto_reserva", "valor_deposito", "categoria_reservada_id", "categoria_reservada"]) await c.query(`ALTER TABLE ${schema}.reservas DROP COLUMN ${n}`);
     d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
     const e = entrada(cpfGerado(), cpfGerado());
-    e.reservas[0] = { ...e.reservas[0], desconto_reserva: "80.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA" };
+    e.reservas[0] = { ...e.reservas[0], desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA" };
     await d.gravar(exec(), tr.transformar(e)); // não falha
-    assert.equal((await d.colunasAusentes("reservas")).length, 3);
-    await c.query(`ALTER TABLE ${schema}.reservas ADD COLUMN desconto_reserva numeric(15,2), ADD COLUMN categoria_reservada_id integer, ADD COLUMN categoria_reservada text`);
+    assert.equal((await d.colunasAusentes("reservas")).length, 4);
+    await c.query(`ALTER TABLE ${schema}.reservas ADD COLUMN desconto_reserva numeric(15,2), ADD COLUMN valor_deposito numeric(15,2), ADD COLUMN categoria_reservada_id integer, ADD COLUMN categoria_reservada text`);
     assert.deepEqual(await d.colunasAusentes("reservas"), []);
     const antes = (await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n;
     const n = await d.gravarReservas("lush_ipiranga", tr.transformar(e).reservas);
     assert.equal(n, 2);
-    const [r] = (await c.query(`SELECT desconto_reserva::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
-    assert.deepEqual(r, { desconto_reserva: "80.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
+    const [r] = (await c.query(`SELECT desconto_reserva::text, valor_deposito::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
+    assert.deepEqual(r, { desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
     assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
   });
 });

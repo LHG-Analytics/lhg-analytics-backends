@@ -102,6 +102,7 @@ export interface LinhaReserva {
   programada_guia: boolean;
   valor_pago_site: string | null;
   desconto_reserva?: string | null;
+  valor_deposito?: string | null;
   categoria_reservada_id?: number | null;
   categoria_reservada?: string | null;
 }
@@ -227,8 +228,10 @@ export interface RawReserva extends Hash {
   programada_guia: boolean;
   /** Site (origem 4): valor PAGO, como no dashboard de Reservas; nulo nos outros canais. */
   valor_pago_site: string | null;
-  /** Desconto da reserva em R$ (no site, desconto / valor = % do cupom). */
+  /** Desconto da reserva em R$. */
   desconto_reserva: string | null;
+  /** R$ cobrado na venda (com desconto e pacote); % do cupom = desconto / (valor_deposito + desconto). */
+  valor_deposito: string | null;
   /** Categoria reservada: a da reserva ou, sem ela, a ATUAL da suíte reservada. */
   categoria_reservada_id: number | null;
   categoria_reservada: string | null;
@@ -465,6 +468,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       programada_guia: !!r.programada_guia,
       valor_pago_site: r.valor_pago_site ?? null,
       desconto_reserva: r.desconto_reserva ?? null,
+      valor_deposito: r.valor_deposito ?? null,
       categoria_reservada_id: r.categoria_reservada_id ?? null,
       categoria_reservada: r.categoria_reservada ?? null,
       ...hash(r.doc),

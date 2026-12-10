@@ -177,7 +177,10 @@ export const TABELAS_RAW: Record<
       c('antecedencia_dias', 'integer', true),
       c('programada_guia', 'boolean'), // Guia agendado (GUIA_SCHEDULED) × imediato (GUIA_GO)
       c('valor_pago_site', 'numeric(15,2)', true), // site: valor PAGO (lançamento RESERVA "cabeça")
-      nova('desconto_reserva', 'numeric(15,2)'), // R$; desconto_reserva / valor = % do cupom do site
+      nova('desconto_reserva', 'numeric(15,2)'), // R$ do desconto da reserva
+      // R$ cobrado na venda (reserva.valor_deposito, já com desconto e com o pacote). Base do % do
+      // cupom do site = valor_deposito + desconto_reserva (o valor da reserva NÃO inclui o pacote).
+      nova('valor_deposito', 'numeric(15,2)'),
       nova('categoria_reservada_id', 'integer'), // categoria da reserva ou, sem ela, a ATUAL da suíte reservada
       nova('categoria_reservada', 'text'), // categoriaapartamento.descricao
       ...hash,
