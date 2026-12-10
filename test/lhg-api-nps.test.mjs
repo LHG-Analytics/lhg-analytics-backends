@@ -890,6 +890,11 @@ describe("regras (NpsService, pool falso)", () => {
     assert.match(svc.SQL_HOSPEDE, /\$2::timestamp/);
     assert.match(svc.SQL_HOSPEDE, /WHERE s\.liberada/);
     assert.doesNotMatch(svc.SQL_HOSPEDE, /identificador|telefone|celular|email|nascimento/);
+    // a coluna ordem não existe no LIV: F (e D/G/A) só a leem por to_jsonb, nunca por lc.ordem
+    for (const sql of [svc.SQL_HOSPEDE, svc.SQL_CONFIRMAR_CPF, svc.SQL_RECENTES, svc.SQL_TEM_CPF]) {
+      assert.doesNotMatch(sql, /\blc\.ordem\b/);
+    }
+    assert.match(svc.SQL_HOSPEDE, /\(to_jsonb\(lc\) ->> 'ordem'\)::int AS ordem/);
     assert.ok(!svc.SQL_CONFIRMAR_CPF.includes("$4"));
   });
 });
