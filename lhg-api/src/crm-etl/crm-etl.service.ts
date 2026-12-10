@@ -82,6 +82,10 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private destinoPii: DestinoPii | null = null;
   /** Unidade → dia (São Paulo) da última passada de PII ok. */
   private piiFeito = new Map<string, string>();
+  /** Unidades com a recarga de raw.reservas (CRM_ETL_RECARGA_RESERVAS_DESDE) feita neste processo. */
+  private recargaFeita = new Set<string>();
+  /** Recarga esperando as colunas novas: avisa uma vez por processo. */
+  private recargaAvisada = false;
   /** M1 ausente: avisa uma vez por dia, sem falhar. */
   private piiSemTabelaAvisado: string | null = null;
 
@@ -143,6 +147,19 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           // já registrado em executar(); segue para a próxima unidade
         }
       }
+      // Recarga só de raw.reservas (colunas novas), depois das estadias, uma vez por processo.
+      if (this.config.recargaReservasDesde) {
+        for (const slug of this.config.unidades) {
+          if (this.recargaFeita.has(slug)) continue;
+          if (!dentroDaJanela(moment.tz(this.relogio(), 'America/Sao_Paulo').hours(), this.config.janela)) break;
+          try {
+            if (await this.recarregarReservas(slug, agoraMs)) this.recargaFeita.add(slug);
+            else break; // colunas ainda não existem no destino: tenta no próximo ciclo
+          } catch {
+            // já registrado em recarregarReservas(); tenta de novo no próximo ciclo
+          }
+        }
+      }
       // PII depois das estadias de TODAS as unidades (não disputa com elas), uma vez por noite.
       if (this.config.pii && this.destinoPii) {
         const diaSp = moment.tz(agoraMs, 'America/Sao_Paulo').format('YYYY-MM-DD');
@@ -181,6 +198,49 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     if (this.incrementalFeito.get(slug) === diaSp) return;
     await this.executar(slug, 'incremental', somar(marca, -this.config.reprocessarDias, 'days'), agoraLocal);
     this.incrementalFeito.set(slug, diaSp);
+  }
+
+  /**
+   * Relê SÓ as reservas da unidade criadas ou com início desde
+   * CRM_ETL_RECARGA_RESERVAS_DESDE até agora e faz upsert em raw.reservas, sem
+   * linha em etl_runs. Retorna false (sem ler nada) enquanto as colunas novas
+   * não existirem no destino. Log só com contagens.
+   */
+  async recarregarReservas(slug: string, agoraMs: number): Promise<boolean> {
+    const ausentes = await this.destino!.colunasAusentes('reservas');
+    if (ausentes.length) {
+      if (!this.recargaAvisada) this.logger.warn(`crm_etl.recarga_reservas aguardando colunas=${ausentes.join(',')}`);
+      this.recargaAvisada = true;
+      return false;
+    }
+    const tenant = getTenant(slug);
+    if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
+    const desde = `${this.config.recargaReservasDesde}T00:00:00.000`;
+    const ate = moment.tz(agoraMs, unidadeCrm(slug).fuso).format(FMT);
+    const t0 = Date.now();
+    try {
+      const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [[], desde, ate]);
+      const lote = transformar({
+        tenant,
+        chave: this.config.chave!,
+        estadias: [],
+        pessoas: [],
+        itens: [],
+        reservas,
+        tabelas: new Map(),
+      });
+      const n = await this.destino!.gravarReservas(slug, lote.reservas);
+      this.logger.log(
+        `crm_etl.recarga_reservas unidade=${slug} desde=${desde} ate=${ate} reservas=${n} ms=${Date.now() - t0}`,
+      );
+      return true;
+    } catch (e) {
+      const err = e as { code?: string; name?: string };
+      this.logger.error(
+        `crm_etl.recarga_reservas.erro unidade=${slug} erro=${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`,
+      );
+      throw e;
+    }
   }
 
   /** Lê a janela de check-out [desde, ate) da unidade e grava no destino. */
