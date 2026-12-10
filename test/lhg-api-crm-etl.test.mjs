@@ -688,3 +688,109 @@ describe("destino Pg: reservas_pacotes", { skip: !process.env.TEST_DATABASE_URL 
     assert.deepEqual((await q(`SELECT id_pacote_uso::text FROM ${schema}.reservas_pacotes ORDER BY 1`)).map((r) => r.id_pacote_uso), ["901"]);
   });
 });
+
+describe("reservas: desconto, categoria reservada e futuras (contrato 09/12)", () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+  const NOVAS = ["desconto_reserva", "categoria_reservada_id", "categoria_reservada"];
+
+  test("SQL lê o desconto, a categoria (da reserva ou da suíte reservada) e as CRIADAS na janela", () => {
+    const sql = sqlm.SQL_RESERVAS;
+    assert.match(sql, /r\.desconto_reserva::numeric\(15,2\)::text AS desconto_reserva/);
+    assert.match(sql, /COALESCE\(r\.id_categoriareserva, ar\.id_categoriaapartamento\)/);
+    assert.match(sql, /dataatendimento >= \$2::timestamp AND dataatendimento < \$3::timestamp/);
+  });
+
+  test("transformar repassa os 3 campos; linha antiga sem eles fica nula", () => {
+    const ent = entrada(cpfGerado(), cpfGerado());
+    ent.reservas[0] = { ...ent.reservas[0], desconto_reserva: "120.00", categoria_reservada_id: 9, categoria_reservada: "SUITE PISCINA" };
+    const lote = tr.transformar(ent);
+    const r = (id) => lote.reservas.find((x) => x.id_reserva === id);
+    assert.deepEqual([r("70").desconto_reserva, r("70").categoria_reservada_id, r("70").categoria_reservada], ["120.00", 9, "SUITE PISCINA"]);
+    assert.deepEqual([r("71").desconto_reserva, r("71").categoria_reservada_id, r("71").categoria_reservada], [null, null, null]);
+  });
+
+  test("as 3 colunas são OPCIONAIS (nulas) no contrato", () => {
+    const cols = raw.TABELAS_RAW.reservas.colunas.filter((c) => NOVAS.includes(c.nome));
+    assert.equal(cols.length, 3);
+    assert.ok(cols.every((c) => c.opcional && c.nulo));
+    assert.match(raw.ddlRaw("raw"), /desconto_reserva numeric\(15,2\),/);
+  });
+
+  test("CRM_ETL_RECARGA_RESERVAS_DESDE: válida liga a recarga; inválida não liga e não desliga o ETL", () => {
+    assert.equal(config({ CRM_ETL_RECARGA_RESERVAS_DESDE: "2026-11-01" }).recargaReservasDesde, "2026-11-01");
+    const inv = config({ CRM_ETL_RECARGA_RESERVAS_DESDE: "01/11/2026" });
+    assert.deepEqual([inv.ativo, inv.recargaReservasDesde], [true, null]);
+    assert.equal(config().recargaReservasDesde, null);
+  });
+
+  test("memória sem as colunas: grava o resto sem elas", async () => {
+    const d = new dst.DestinoMemoria();
+    d.semColunas = new Set(NOVAS);
+    const ent = entrada(cpfGerado(), cpfGerado());
+    ent.reservas[0] = { ...ent.reservas[0], desconto_reserva: "10.00" };
+    await d.gravar(exec(), tr.transformar(ent));
+    assert.deepEqual(await d.colunasAusentes("reservas"), NOVAS);
+    assert.ok(d.linhas("reservas").every((l) => !("desconto_reserva" in l)));
+  });
+
+  test("recarga: espera as colunas; depois relê SÓ reservas desde a data, sem etl_runs, uma vez por processo", async () => {
+    const d = new dst.DestinoMemoria();
+    d.semColunas = new Set(NOVAS);
+    const pool = poolFalso([]);
+    const orig = pool.queryWithParams;
+    const linha = { ...entrada(cpfGerado(), cpfGerado()).reservas[0], loc: null, desconto_reserva: "50.00", categoria_reservada_id: 3, categoria_reservada: "STANDARD" };
+    pool.queryWithParams = async (slug, sql, params) => {
+      if (sql.includes("AS id_reserva") && params[1] === "2026-11-01T00:00:00.000") {
+        pool.chamadas.push({ slug, recarga: true, params });
+        return [linha];
+      }
+      return orig(slug, sql, params);
+    };
+    const s = new CrmEtlService(pool, d, config({ CRM_ETL_UNIDADES: "tout", CRM_ETL_BACKFILL_DESDE: "2026-12-01", CRM_ETL_RECARGA_RESERVAS_DESDE: "2026-11-01" }));
+    const agora = ms("2026-12-10T03:00:00-03:00");
+    s.relogio = () => agora;
+    await s.ciclo(agora);
+    assert.equal(pool.chamadas.filter((c) => c.recarga).length, 0); // colunas ausentes: não lê
+    const runs = d.runs.length;
+    d.semColunas = new Set();
+    await s.ciclo(agora + 10 * 60_000);
+    const rec = pool.chamadas.filter((c) => c.recarga);
+    assert.equal(rec.length, 1);
+    assert.equal(rec[0].params[1], "2026-11-01T00:00:00.000");
+    assert.equal(d.runs.length, runs); // nenhuma linha nova em etl_runs
+    const r = d.linhas("reservas").find((x) => x.id_reserva === linha.id_reserva);
+    assert.deepEqual([r.desconto_reserva, r.categoria_reservada], ["50.00", "STANDARD"]);
+    await s.ciclo(agora + 20 * 60_000);
+    assert.equal(pool.chamadas.filter((c) => c.recarga).length, 1); // não repete
+  });
+});
+
+describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const schema = `crm_raw_res_${crypto.randomBytes(4).toString("hex")}`;
+  let pg, c, d;
+  after(async () => {
+    await d?.fechar();
+    if (c) { await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); await c.end(); }
+  });
+
+  test("sem as colunas grava sem elas; com elas grava; gravarReservas não cria etl_runs", async () => {
+    pg = require("pg");
+    c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(raw.ddlRaw(schema));
+    for (const n of ["desconto_reserva", "categoria_reservada_id", "categoria_reservada"]) await c.query(`ALTER TABLE ${schema}.reservas DROP COLUMN ${n}`);
+    d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
+    const e = entrada(cpfGerado(), cpfGerado());
+    e.reservas[0] = { ...e.reservas[0], desconto_reserva: "80.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA" };
+    await d.gravar(exec(), tr.transformar(e)); // não falha
+    assert.equal((await d.colunasAusentes("reservas")).length, 3);
+    await c.query(`ALTER TABLE ${schema}.reservas ADD COLUMN desconto_reserva numeric(15,2), ADD COLUMN categoria_reservada_id integer, ADD COLUMN categoria_reservada text`);
+    assert.deepEqual(await d.colunasAusentes("reservas"), []);
+    const antes = (await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n;
+    const n = await d.gravarReservas("lush_ipiranga", tr.transformar(e).reservas);
+    assert.equal(n, 2);
+    const [r] = (await c.query(`SELECT desconto_reserva::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
+    assert.deepEqual(r, { desconto_reserva: "80.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
+    assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
+  });
+});
