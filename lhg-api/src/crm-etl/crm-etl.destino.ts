@@ -7,7 +7,7 @@
  * dados gravados.
  */
 import { Pool } from 'pg';
-import { LoteRaw } from './crm-etl.transformar';
+import { LoteRaw, RawColaborador } from './crm-etl.transformar';
 import { ORDEM_GRAVACAO, TABELAS_RAW, TabelaRaw } from './crm-etl.raw';
 
 export interface ExecucaoEtl {
@@ -22,6 +22,13 @@ export interface ExecucaoEtl {
 
 export type Contagens = Record<(typeof ORDEM_GRAVACAO)[number], number>;
 
+/** Aniversário de um cliente (só id interno + dia + mês). */
+export interface LinhaNascimento {
+  id_cliente: string;
+  mes_nascimento: number;
+  dia_nascimento: number;
+}
+
 export interface DestinoCrm {
   /** `ate` da última execução ok da unidade (hora local), ou null se nunca rodou. */
   marcaDagua(unidade: string): Promise<string | null>;
@@ -33,6 +40,16 @@ export interface DestinoCrm {
   gravarReservas(unidade: string, reservas: LoteRaw['reservas']): Promise<number>;
   /** Colunas OPCIONAIS da tabela que ainda não existem no destino. */
   colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]>;
+  /** F4: as colunas do aniversário e a tabela de colaboradores já existem no destino? */
+  prontoF4(): Promise<{ nascimento: boolean; colaboradores: boolean }>;
+  /**
+   * F4: dia/mês do aniversário de TODOS os clientes da unidade que têm a data.
+   * Só atualiza quem já está em raw.clientes (e mudou); limpa quem perdeu a
+   * data. Sem linha em etl_runs. Mesma trava da unidade.
+   */
+  sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }>;
+  /** F4: foto completa dos colaboradores da unidade (upsert); quem sumiu vira ativo = false. */
+  gravarColaboradores(unidade: string, linhas: RawColaborador[]): Promise<{ gravados: number; desativados: number }>;
   registrarErro(exec: ExecucaoEtl, erro: string): Promise<void>;
   fechar(): Promise<void>;
 }
@@ -154,6 +171,72 @@ export class DestinoPg implements DestinoCrm {
     } finally {
       cli.release();
     }
+  }
+
+  async prontoF4(): Promise<{ nascimento: boolean; colaboradores: boolean }> {
+    const ausentes = await this.ausentes(this.pool, TABELAS_RAW.clientes);
+    return {
+      nascimento: !ausentes.has('mes_nascimento') && !ausentes.has('dia_nascimento'),
+      colaboradores: await this.existe(this.pool, TABELAS_RAW.colaboradores.nome),
+    };
+  }
+
+  /** Uma transação com a trava da unidade (a mesma do ETL e da recarga). */
+  private async comTrava<T>(unidade: string, f: (cli: { query: Pool['query'] }) => Promise<T>): Promise<T> {
+    const cli = await this.pool.connect();
+    try {
+      await cli.query('BEGIN');
+      const trava = await cli.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok', [`crm_etl:${unidade}`]);
+      if (!trava.rows[0]?.ok) throw new Error('crm_etl: outra gravação da unidade em andamento');
+      const r = await f(cli);
+      await cli.query('COMMIT');
+      return r;
+    } catch (e) {
+      await cli.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      cli.release();
+    }
+  }
+
+  async sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }> {
+    const tab = this.t('clientes');
+    return this.comTrava(unidade, async (cli) => {
+      let atualizados = 0;
+      for (let i = 0; i < linhas.length; i += LOTE_SQL * 5) {
+        const r = await cli.query(
+          `UPDATE ${tab} c SET mes_nascimento = v.mes_nascimento, dia_nascimento = v.dia_nascimento, atualizado_em = now()
+           FROM jsonb_to_recordset($2::jsonb) AS v(id_cliente bigint, mes_nascimento smallint, dia_nascimento smallint)
+           WHERE c.unidade = $1 AND c.id_cliente = v.id_cliente
+             AND (c.mes_nascimento, c.dia_nascimento) IS DISTINCT FROM (v.mes_nascimento, v.dia_nascimento)`,
+          [unidade, JSON.stringify(linhas.slice(i, i + LOTE_SQL * 5))],
+        );
+        atualizados += r.rowCount ?? 0;
+      }
+      const limpos = await cli.query(
+        `UPDATE ${tab} SET mes_nascimento = NULL, dia_nascimento = NULL, atualizado_em = now()
+         WHERE unidade = $1 AND (mes_nascimento IS NOT NULL OR dia_nascimento IS NOT NULL)
+           AND NOT (id_cliente = ANY($2::bigint[]))`,
+        [unidade, linhas.map((l) => l.id_cliente)],
+      );
+      return { atualizados, limpos: limpos.rowCount ?? 0 };
+    });
+  }
+
+  async gravarColaboradores(unidade: string, linhas: RawColaborador[]): Promise<{ gravados: number; desativados: number }> {
+    const t = TABELAS_RAW.colaboradores;
+    return this.comTrava(unidade, async (cli) => {
+      const sql = this.sqlUpsert(t);
+      for (let i = 0; i < linhas.length; i += LOTE_SQL) {
+        await cli.query(sql, [JSON.stringify(linhas.slice(i, i + LOTE_SQL))]);
+      }
+      const r = await cli.query(
+        `UPDATE ${this.t(t.nome)} SET ativo = false, desligado_em = COALESCE(desligado_em, current_date), atualizado_em = now()
+         WHERE unidade = $1 AND ativo AND NOT (id_colaborador = ANY($2::bigint[]))`,
+        [unidade, linhas.map((l) => l.id_colaborador)],
+      );
+      return { gravados: linhas.length, desativados: r.rowCount ?? 0 };
+    });
   }
 
   /** A tabela existe no schema de destino? (to_regclass: barato, sem erro se não existir) */
@@ -304,6 +387,56 @@ export class DestinoMemoria implements DestinoCrm {
 
   async colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]> {
     return TABELAS_RAW[tabela].colunas.filter((c) => c.opcional && this.semColunas.has(c.nome)).map((c) => c.nome);
+  }
+
+  /** Tabelas opcionais "ainda não criadas" (simula a migration pendente). */
+  semTabelas = new Set<string>();
+
+  async prontoF4(): Promise<{ nascimento: boolean; colaboradores: boolean }> {
+    return {
+      nascimento: !this.semColunas.has('mes_nascimento') && !this.semColunas.has('dia_nascimento'),
+      colaboradores: !this.semTabelas.has('colaboradores'),
+    };
+  }
+
+  async sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }> {
+    const tab = this.tabelas.get('clientes') ?? new Map<string, Record<string, unknown>>();
+    const por = new Map(linhas.map((l) => [l.id_cliente, l]));
+    let atualizados = 0;
+    let limpos = 0;
+    for (const c of tab.values()) {
+      if (c.unidade !== unidade) continue;
+      const v = por.get(String(c.id_cliente));
+      if (v) {
+        if (c.mes_nascimento !== v.mes_nascimento || c.dia_nascimento !== v.dia_nascimento) {
+          c.mes_nascimento = v.mes_nascimento;
+          c.dia_nascimento = v.dia_nascimento;
+          atualizados++;
+        }
+      } else if (c.mes_nascimento != null || c.dia_nascimento != null) {
+        c.mes_nascimento = null;
+        c.dia_nascimento = null;
+        limpos++;
+      }
+    }
+    return { atualizados, limpos };
+  }
+
+  async gravarColaboradores(unidade: string, linhas: RawColaborador[]): Promise<{ gravados: number; desativados: number }> {
+    const t = TABELAS_RAW.colaboradores;
+    const tab = this.tabelas.get(t.nome) ?? new Map<string, Record<string, unknown>>();
+    this.upsertMem(tab, t, linhas as unknown as Record<string, unknown>[]);
+    const ids = new Set(linhas.map((l) => l.id_colaborador));
+    let desativados = 0;
+    for (const l of tab.values()) {
+      if (l.unidade === unidade && l.ativo && !ids.has(String(l.id_colaborador))) {
+        l.ativo = false;
+        l.desligado_em ??= new Date().toISOString().slice(0, 10);
+        desativados++;
+      }
+    }
+    this.tabelas.set(t.nome, tab);
+    return { gravados: linhas.length, desativados };
   }
 
   async registrarErro(exec: ExecucaoEtl, erro: string): Promise<void> {
