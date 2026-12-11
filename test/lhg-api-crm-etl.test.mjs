@@ -803,7 +803,8 @@ describe("F4: aniversário (dia e mês) em raw.clientes", () => {
   test("diaMes(): os dois válidos ou os dois null", () => {
     assert.deepEqual(tr.diaMes(3, 15), { mes_nascimento: 3, dia_nascimento: 15 });
     assert.deepEqual(tr.diaMes("12", "31"), { mes_nascimento: 12, dia_nascimento: 31 });
-    for (const [m, d] of [[null, 1], [1, null], [0, 1], [13, 1], [1, 0], [1, 32], [1.5, 2], [undefined, undefined]]) {
+    assert.deepEqual(tr.diaMes(2, 29), { mes_nascimento: 2, dia_nascimento: 29 }); // 29/02 vale
+    for (const [m, d] of [[null, 1], [1, null], [0, 1], [13, 1], [1, 0], [1, 32], [1.5, 2], [undefined, undefined], [4, 31], [2, 30], [6, 31], [11, 31]]) {
       assert.deepEqual(tr.diaMes(m, d), { mes_nascimento: null, dia_nascimento: null }, `${m}/${d}`);
     }
   });
