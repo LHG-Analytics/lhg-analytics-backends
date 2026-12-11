@@ -795,3 +795,205 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
   });
 });
+
+// ── F4: aniversário (dia/mês) e colaboradores ─────────────────────────────────
+describe("F4: aniversário (dia e mês) em raw.clientes", () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+
+  test("diaMes(): os dois válidos ou os dois null", () => {
+    assert.deepEqual(tr.diaMes(3, 15), { mes_nascimento: 3, dia_nascimento: 15 });
+    assert.deepEqual(tr.diaMes("12", "31"), { mes_nascimento: 12, dia_nascimento: 31 });
+    for (const [m, d] of [[null, 1], [1, null], [0, 1], [13, 1], [1, 0], [1, 32], [1.5, 2], [undefined, undefined]]) {
+      assert.deepEqual(tr.diaMes(m, d), { mes_nascimento: null, dia_nascimento: null }, `${m}/${d}`);
+    }
+  });
+
+  test("SQL: só dia e mês saem, e só com ano 1920–2010; a data inteira não sai", () => {
+    for (const sql of [sqlm.SQL_NASCIMENTOS, sqlm.sqlPessoas(true)]) {
+      assert.match(sql, /BETWEEN 1920 AND 2010 THEN EXTRACT\(MONTH FROM p\.nascimento\)::int END AS mes_nascimento/);
+      assert.match(sql, /BETWEEN 1920 AND 2010 THEN EXTRACT\(DAY FROM p\.nascimento\)::int END AS dia_nascimento/);
+      assert.doesNotMatch(sql, /p\.nascimento AS|to_char\(p\.nascimento|p\.nascimento::text/);
+    }
+    assert.doesNotMatch(sqlm.SQL_NASCIMENTOS, /nome|identificador|celular|telefone|email/);
+  });
+
+  test("transformar: o cliente leva dia e mês; sem eles, null", () => {
+    const e = entrada(cpfGerado(), cpfGerado());
+    e.pessoas = e.pessoas.map((p) => (p.id_cliente === "901" ? { ...p, mes_nascimento: 7, dia_nascimento: 9 } : p));
+    const c = (id) => tr.transformar(e).clientes.find((x) => x.id_cliente === id);
+    assert.deepEqual([c("901").mes_nascimento, c("901").dia_nascimento, c("901").ano_nascimento], [7, 9, 1985]);
+    assert.deepEqual([c("902").mes_nascimento, c("902").dia_nascimento], [null, null]);
+  });
+
+  test("as 2 colunas são OPCIONAIS no contrato (o ETL não depende da migration)", () => {
+    const cols = raw.TABELAS_RAW.clientes.colunas.filter((c) => ["mes_nascimento", "dia_nascimento"].includes(c.nome));
+    assert.deepEqual(cols.map((c) => [c.nome, c.tipo, c.nulo, c.opcional]), [
+      ["mes_nascimento", "smallint", true, true],
+      ["dia_nascimento", "smallint", true, true],
+    ]);
+  });
+});
+
+describe("F4: colaboradores (raw.colaboradores, só hashes)", () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+  const pii = require("../lhg-api/dist/crm-etl/crm-etl.pii.js");
+  const un = tr.unidadeCrm("lush_ipiranga");
+
+  test("SQL: funcionario → pessoapapel → pessoa; ativo = sem dataexclusao; o nome nem é lido", () => {
+    const sql = sqlm.SQL_COLABORADORES;
+    assert.match(sql, /JOIN pessoapapel pp ON pp\.id = f\.id/);
+    assert.match(sql, /\(f\.dataexclusao IS NULL AND pp\.dataexclusao IS NULL\) AS ativo/);
+    assert.doesNotMatch(sql, /p\.nome|nascimento|observacao/);
+  });
+
+  test("os MESMOS hashes de raw.clientes (doc) e de raw.clientes_pii (tel/e-mail); nada em claro", () => {
+    const cpf = cpfGerado();
+    const l = { id_colaborador: "55", doc: mascara(cpf), celular: TEL, telefone1: null, telefone2: null, email: EMAIL.toUpperCase(), ativo: true, desligado_em: null };
+    const r = tr.colaboradorRaw(un, CHAVE, l);
+    const cliente = tr.clienteRaw(un, CHAVE, { id_cliente: "1", id_pessoa: "1", doc: cpf, celular: null, telefone1: null, telefone2: null, email: null, sexo: null, ano_nascimento: null, cadastro_em: null });
+    const p = pii.linhaPii("lush_ipiranga", "BR", { id_cliente: "1", id_pessoa: "1", versao: 1, nome: NOME, doc: cpf, celular: TEL, telefone1: null, telefone2: null, email: EMAIL }, { aes: { id: "a1", chave: crypto.randomBytes(32) }, hmac: CHAVE });
+    assert.equal(r.doc_hash, cliente.doc_hash);
+    assert.equal(r.tel_hash, p.tel_hash);
+    assert.equal(r.email_hash, p.email_hash);
+    assert.deepEqual([r.doc_key_id, r.hash_key_id, r.ativo, r.desligado_em], ["k1", "k1", true, null]);
+    const tudo = JSON.stringify(r);
+    for (const proibido of [cpf, mascara(cpf), TEL, EMAIL, EMAIL.toUpperCase(), "90000"]) assert.ok(!tudo.includes(proibido));
+    assert.deepEqual(Object.keys(r).sort(), raw.TABELAS_RAW.colaboradores.colunas.map((c) => c.nome).sort());
+  });
+
+  test("sem documento/contato válidos: hashes null; desligado leva a data, ativo não", () => {
+    const r = tr.colaboradorRaw(un, CHAVE, { id_colaborador: "56", doc: "123", celular: "123", telefone1: null, telefone2: null, email: "sem-arroba", ativo: false, desligado_em: "2026-11-30" });
+    assert.deepEqual([r.doc_hash, r.tel_hash, r.email_hash, r.hash_key_id, r.ativo, r.desligado_em], [null, null, null, null, false, "2026-11-30"]);
+    assert.equal(tr.colaboradorRaw(un, CHAVE, { id_colaborador: "57", doc: null, celular: null, telefone1: null, telefone2: null, email: null, ativo: true, desligado_em: "2026-01-01" }).desligado_em, null);
+  });
+
+  test("tabela OPCIONAL fora do lote das estadias (não entra em ORDEM_GRAVACAO)", () => {
+    assert.equal(raw.TABELAS_RAW.colaboradores.opcional, true);
+    assert.ok(!raw.ORDEM_GRAVACAO.includes("colaboradores"));
+    assert.match(raw.ddlRaw("raw"), /CREATE TABLE raw\.colaboradores/);
+  });
+});
+
+describe("F4 no agendador (destino em memória)", () => {
+  const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+  const poolF4 = () => {
+    const p = poolFalso([]);
+    const orig = p.queryWithParams;
+    p.queryWithParams = async (slug, sql, params) => {
+      if (sql === sqlm.SQL_NASCIMENTOS) {
+        p.chamadas.push({ f4: "nasc" });
+        return [{ id_cliente: "901", mes_nascimento: 7, dia_nascimento: 9 }, { id_cliente: "777", mes_nascimento: 2, dia_nascimento: 28 }];
+      }
+      if (sql === sqlm.SQL_COLABORADORES) {
+        p.chamadas.push({ f4: "colab" });
+        return p.colab ?? [{ id_colaborador: "55", doc: cpfGerado(), celular: null, telefone1: null, telefone2: null, email: null, ativo: true, desligado_em: null }];
+      }
+      return orig(slug, sql, params);
+    };
+    return p;
+  };
+  const agora = ms("2026-12-11T03:00:00-03:00");
+  const servicoF4 = (pool, d) => {
+    const s = new CrmEtlService(pool, d, config({ CRM_ETL_UNIDADES: "tout", CRM_ETL_BACKFILL_DESDE: "2026-12-09" }));
+    s.relogio = () => agora;
+    return s;
+  };
+
+  test("sem a migration (colunas e tabela ausentes): nada é lido nem gravado", async () => {
+    const pool = poolF4();
+    const d = new dst.DestinoMemoria();
+    d.semColunas = new Set(["mes_nascimento", "dia_nascimento"]);
+    d.semTabelas = new Set(["colaboradores"]);
+    await servicoF4(pool, d).ciclo(agora);
+    assert.equal(pool.chamadas.filter((c) => c.f4).length, 0);
+    assert.equal(d.linhas("colaboradores").length, 0);
+  });
+
+  test("com a migration: sincroniza o aniversário (atualiza, limpa) e grava colaboradores; uma vez por noite", async () => {
+    const pool = poolF4();
+    const d = new dst.DestinoMemoria();
+    d.tabelas.set("clientes", new Map([
+      ["tout|901", { unidade: "tout", id_cliente: "901", mes_nascimento: null, dia_nascimento: null }],
+      ["tout|902", { unidade: "tout", id_cliente: "902", mes_nascimento: 1, dia_nascimento: 1 }],
+      ["altana|901", { unidade: "altana", id_cliente: "901", mes_nascimento: 5, dia_nascimento: 5 }],
+    ]));
+    d.tabelas.set("colaboradores", new Map([["tout|10", { unidade: "tout", id_colaborador: "10", ativo: true, desligado_em: null }]]));
+    const s = servicoF4(pool, d);
+    await s.ciclo(agora);
+    const cli = (k) => d.tabelas.get("clientes").get(k);
+    assert.deepEqual([cli("tout|901").mes_nascimento, cli("tout|901").dia_nascimento], [7, 9]);
+    assert.deepEqual([cli("tout|902").mes_nascimento, cli("tout|902").dia_nascimento], [null, null]);
+    assert.equal(cli("altana|901").mes_nascimento, 5); // outra unidade: intocada
+    assert.equal(d.tabelas.get("clientes").has("tout|777"), false); // não cria cliente
+    const col = d.linhas("colaboradores");
+    assert.equal(col.find((c) => c.id_colaborador === "55").ativo, true);
+    const antigo = col.find((c) => c.id_colaborador === "10");
+    assert.equal(antigo.ativo, false);
+    assert.match(antigo.desligado_em, /^\d{4}-\d{2}-\d{2}$/);
+    const n = pool.chamadas.filter((c) => c.f4).length;
+    assert.equal(n, 2);
+    await s.ciclo(agora + 10 * 60_000);
+    assert.equal(pool.chamadas.filter((c) => c.f4).length, n); // não repete na mesma noite
+  });
+
+  test("leitura VAZIA de colaboradores não desativa ninguém", async () => {
+    const pool = poolF4();
+    pool.colab = [];
+    const d = new dst.DestinoMemoria();
+    d.tabelas.set("colaboradores", new Map([["tout|10", { unidade: "tout", id_colaborador: "10", ativo: true, desligado_em: null }]]));
+    await servicoF4(pool, d).ciclo(agora);
+    assert.equal(d.tabelas.get("colaboradores").get("tout|10").ativo, true);
+  });
+});
+
+describe("F4 no destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const schema = `crm_raw_f4_${crypto.randomBytes(4).toString("hex")}`;
+  let pg, c, d;
+  after(async () => {
+    await d?.fechar();
+    if (c) { await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); await c.end(); }
+  });
+
+  test("prontoF4 segue a migration; sincroniza o aniversário e a foto dos colaboradores", async () => {
+    pg = require("pg");
+    c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(raw.ddlRaw(schema));
+    await c.query(`ALTER TABLE ${schema}.clientes DROP COLUMN mes_nascimento, DROP COLUMN dia_nascimento`);
+    await c.query(`DROP TABLE ${schema}.colaboradores`);
+    d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
+    assert.deepEqual(await d.prontoF4(), { nascimento: false, colaboradores: false });
+    // o ETL normal grava clientes SEM as colunas novas (não falha)
+    const exec = { id: crypto.randomUUID(), unidade: "lush_ipiranga", modo: "incremental", desde: "2026-11-15T00:00:00.000", ate: "2026-11-17T00:00:00.000", iniciadoEm: new Date() };
+    await d.gravar(exec, tr.transformar(entrada(cpfGerado(), cpfGerado())));
+    // migration do CRM
+    await c.query(`ALTER TABLE ${schema}.clientes ADD COLUMN mes_nascimento smallint, ADD COLUMN dia_nascimento smallint`);
+    await c.query(raw.ddlRaw(schema).split(";").find((x) => x.includes(`CREATE TABLE ${schema}.colaboradores`)));
+    assert.deepEqual(await d.prontoF4(), { nascimento: true, colaboradores: true });
+
+    await c.query(`UPDATE ${schema}.clientes SET mes_nascimento = 1, dia_nascimento = 1 WHERE id_cliente = 902`);
+    const r1 = await d.sincronizarNascimentos("lush_ipiranga", [
+      { id_cliente: "901", mes_nascimento: 7, dia_nascimento: 9 },
+      { id_cliente: "777", mes_nascimento: 2, dia_nascimento: 28 },
+    ]);
+    assert.deepEqual(r1, { atualizados: 1, limpos: 1 });
+    const nasc = (await c.query(`SELECT id_cliente::text, mes_nascimento, dia_nascimento FROM ${schema}.clientes ORDER BY 1`)).rows;
+    assert.deepEqual(nasc, [
+      { id_cliente: "901", mes_nascimento: 7, dia_nascimento: 9 },
+      { id_cliente: "902", mes_nascimento: null, dia_nascimento: null },
+    ]);
+    // de novo, sem mudança: nada atualizado
+    assert.deepEqual(await d.sincronizarNascimentos("lush_ipiranga", [{ id_cliente: "901", mes_nascimento: 7, dia_nascimento: 9 }]), { atualizados: 0, limpos: 0 });
+
+    const un = tr.unidadeCrm("lush_ipiranga");
+    const linha = (id, ativo = true) => tr.colaboradorRaw(un, CHAVE, { id_colaborador: id, doc: cpfGerado(), celular: TEL, telefone1: null, telefone2: null, email: null, ativo, desligado_em: ativo ? null : "2026-12-01" });
+    assert.deepEqual(await d.gravarColaboradores("lush_ipiranga", [linha("1"), linha("2"), linha("3", false)]), { gravados: 3, desativados: 0 });
+    assert.deepEqual(await d.gravarColaboradores("lush_ipiranga", [linha("1"), linha("3", false)]), { gravados: 2, desativados: 1 });
+    const col = (await c.query(`SELECT id_colaborador::text AS id, ativo, desligado_em IS NOT NULL AS tem_data, doc_hash IS NOT NULL AS doc, tel_hash IS NOT NULL AS tel FROM ${schema}.colaboradores ORDER BY 1`)).rows;
+    assert.deepEqual(col, [
+      { id: "1", ativo: true, tem_data: false, doc: true, tel: true },
+      { id: "2", ativo: false, tem_data: true, doc: true, tel: true },
+      { id: "3", ativo: false, tem_data: true, doc: true, tel: true },
+    ]);
+  });
+});

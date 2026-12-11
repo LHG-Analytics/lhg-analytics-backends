@@ -90,6 +90,44 @@ WHERE pr.reserva_id = ANY($1::int[])
 ORDER BY u.id`;
 
 /**
+ * Dia e mês do aniversário (F4): só com ano plausível (1920–2010); fora disso,
+ * NULL. A data inteira não sai do banco (o ano já vem em ano_nascimento).
+ */
+export const NASC_ANO_MIN = 1920;
+export const NASC_ANO_MAX = 2010;
+const anoOk = `EXTRACT(YEAR FROM p.nascimento) BETWEEN ${NASC_ANO_MIN} AND ${NASC_ANO_MAX}`;
+export const COLUNAS_DIA_MES = `CASE WHEN ${anoOk} THEN EXTRACT(MONTH FROM p.nascimento)::int END AS mes_nascimento,
+       CASE WHEN ${anoOk} THEN EXTRACT(DAY FROM p.nascimento)::int END AS dia_nascimento`;
+
+/**
+ * Sincronização diária do aniversário: TODOS os clientes da unidade com dia e
+ * mês válidos (o destino só atualiza quem já está em raw.clientes e limpa quem
+ * perdeu a data). Só id + dia + mês saem do banco.
+ */
+export const SQL_NASCIMENTOS = `
+SELECT cl.id::text AS id_cliente, ${COLUNAS_DIA_MES}
+FROM cliente cl
+JOIN pessoapapel pp ON pp.id = cl.id
+JOIN pessoa p ON p.id = pp.id_pessoa
+WHERE p.nascimento IS NOT NULL AND ${anoOk}`;
+
+/**
+ * Colaboradores (F4: exclusão das campanhas): funcionario.id = pessoapapel.id
+ * (papel FUNCIONARIO) → pessoa. Ativo = sem dataexclusao no funcionário nem no
+ * papel (funcionario.demissao quase nunca é preenchida). Documento e contatos
+ * saem do banco só para virar HMAC em memória; o nome nem é lido.
+ */
+export const SQL_COLABORADORES = `
+SELECT f.id::text AS id_colaborador, p.identificador AS doc,
+       p.celular, p.telefone1, p.telefone2, p.email,
+       (f.dataexclusao IS NULL AND pp.dataexclusao IS NULL) AS ativo,
+       to_char(COALESCE(f.dataexclusao, pp.dataexclusao), 'YYYY-MM-DD') AS desligado_em
+FROM funcionario f
+JOIN pessoapapel pp ON pp.id = f.id
+JOIN pessoa p ON p.id = pp.id_pessoa
+ORDER BY f.id`;
+
+/**
  * Pessoas ligadas a qualquer locação da cadeia ($1 = ids). O documento e os
  * contatos saem do banco só para virar hash/booleano em memória.
  */
@@ -102,6 +140,7 @@ SELECT x.id_locacaoapartamento::text AS loc, x.id_cliente::text AS id_cliente,
        -- Só para o gênero pelo 1º nome (A1), em memória: NUNCA vai para o raw.
        split_part(trim(p.nome), ' ', 1) AS primeiro_nome,
        EXTRACT(YEAR FROM p.nascimento)::int AS ano_nascimento,
+       ${COLUNAS_DIA_MES},
        to_char(cl.datacadastro AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS cadastro_em
 FROM col_locacaoapartamento_cliente x
 JOIN cliente cl ON cl.id = x.id_cliente

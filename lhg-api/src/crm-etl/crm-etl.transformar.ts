@@ -10,6 +10,7 @@ import { docHash, normalizarDocumento, TipoDocumento } from './crm-etl.doc';
 import { ehPacote, grupoDoItem } from './crm-etl.grupos';
 import { FonteGenero, Genero, generoDe } from './crm-etl.genero';
 import { MotivoExclusao, motivoExclusao } from './crm-etl.motivo';
+import { escolherTelefones, hmacHex, mensagemEmail, mensagemTel, normalizarEmail } from './crm-etl.pii';
 
 export interface UnidadeCrm {
   slug: string;
@@ -62,6 +63,9 @@ export interface LinhaPessoa {
   /** Só para o gênero pelo 1º nome (A1); nunca sai desta função. */
   primeiro_nome?: string | null;
   ano_nascimento: number | null;
+  /** Aniversário (F4); ausente nas linhas da carga sob demanda. */
+  mes_nascimento?: number | null;
+  dia_nascimento?: number | null;
   cadastro_em: string | null;
 }
 export interface LinhaItem {
@@ -169,6 +173,9 @@ export interface RawCliente extends Hash {
   genero: Genero | null;
   genero_fonte: FonteGenero | null;
   ano_nascimento: number | null;
+  /** Aniversário (F4): dia e mês, os dois ou nenhum. */
+  mes_nascimento: number | null;
+  dia_nascimento: number | null;
   cadastro_em: string | null;
 }
 export interface RawItem {
@@ -345,7 +352,67 @@ export function clienteRaw(
     sexo: (p.sexo ?? '').trim().toUpperCase() || null,
     ...generoDe(p.sexo, p.primeiro_nome, generos),
     ano_nascimento: p.ano_nascimento,
+    ...diaMes(p.mes_nascimento, p.dia_nascimento),
     cadastro_em: p.cadastro_em,
+  };
+}
+
+/** Dia e mês do aniversário: os dois válidos, ou os dois null (nunca só um). */
+export function diaMes(
+  mes: number | string | null | undefined,
+  dia: number | string | null | undefined,
+): { mes_nascimento: number | null; dia_nascimento: number | null } {
+  const m = Number(mes);
+  const d = Number(dia);
+  const ok = mes != null && dia != null && Number.isInteger(m) && Number.isInteger(d) && m >= 1 && m <= 12 && d >= 1 && d <= 31;
+  return ok ? { mes_nascimento: m, dia_nascimento: d } : { mes_nascimento: null, dia_nascimento: null };
+}
+
+/** Colaborador lido do Automo (SQL_COLABORADORES; só em memória). */
+export interface LinhaColaborador {
+  id_colaborador: string;
+  doc: string | null;
+  celular: string | null;
+  telefone1: string | null;
+  telefone2: string | null;
+  email: string | null;
+  ativo: boolean;
+  desligado_em: string | null;
+}
+
+export interface RawColaborador {
+  unidade: string;
+  id_colaborador: string;
+  doc_hash: string | null;
+  doc_key_id: string | null;
+  tel_hash: string | null;
+  email_hash: string | null;
+  hash_key_id: string | null;
+  ativo: boolean;
+  desligado_em: string | null;
+}
+
+/**
+ * Linha de raw.colaboradores: o MESMO doc_hash de raw.clientes e os MESMOS
+ * tel_hash/email_hash de raw.clientes_pii (chave do doc_hash), para o CRM
+ * casar. Nada em claro.
+ */
+export function colaboradorRaw(un: UnidadeCrm, chave: { id: string; segredo: string }, l: LinhaColaborador): RawColaborador {
+  const h = hashDoc(un, chave, l.doc);
+  const tel = escolherTelefones([l.celular, l.telefone1, l.telefone2], un.pais).escolhido;
+  const email = normalizarEmail(l.email);
+  const telHash = tel ? hmacHex(chave.segredo, mensagemTel(tel)) : null;
+  const emailHash = email ? hmacHex(chave.segredo, mensagemEmail(email)) : null;
+  return {
+    unidade: un.slug,
+    id_colaborador: l.id_colaborador,
+    doc_hash: h.doc_hash,
+    doc_key_id: h.doc_key_id,
+    tel_hash: telHash,
+    email_hash: emailHash,
+    hash_key_id: telHash || emailHash ? chave.id : null,
+    ativo: !!l.ativo,
+    desligado_em: l.ativo ? null : (l.desligado_em ?? null),
   };
 }
 
