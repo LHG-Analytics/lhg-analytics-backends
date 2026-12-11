@@ -28,13 +28,15 @@ import * as moment from 'moment-timezone';
 import { Pool } from 'pg';
 import { TenantPoolService } from '../database/tenant-pool.service';
 import { CrmEtlConfig, dentroDaJanela, lerConfigCrmEtl } from './crm-etl.config';
-import { opcoesConexao, sqlUpsertRaw } from './crm-etl.destino';
+import { opcoesConexao, semAusentes, sqlUpsertRaw } from './crm-etl.destino';
 import { excluido, ExclusoesPii, linhaPii, RawClientePii } from './crm-etl.pii';
 import { sqlsPii } from './crm-etl.pii-destino';
 import { TABELAS_RAW } from './crm-etl.raw';
 import { clienteRaw, RawCliente, unidadeCrm } from './crm-etl.transformar';
 
 export const SOB_DEMANDA_INTERVALO_MS = 60_000;
+const semOpcionais = (t: (typeof TABELAS_RAW)['clientes']) =>
+  semAusentes(t, new Set(t.colunas.filter((c) => c.opcional).map((c) => c.nome)));
 /** Máximo de ids por unidade em cada rodada (o resto fica para a próxima). */
 export const SOB_DEMANDA_LOTE = 50;
 /** Ids já confirmados no CRM guardados em memória (depois disso, recomeça). */
@@ -271,8 +273,10 @@ export class DestinoSobDemandaPg implements DestinoSobDemanda {
         [`crm_etl:${unidade}`, `crm_pii:${unidade}`],
       );
       if (!trava.rows[0]?.ok) throw new Error('crm_sob_demanda: ETL ou PII da unidade em andamento');
+      // Sem as colunas opcionais (dia/mês do aniversário): a sincronização da noite as preenche,
+      // e o job não depende da migration do CRM.
       if (lote.clientes.length)
-        await cli.query(sqlUpsertRaw(this.schema, TABELAS_RAW.clientes), [JSON.stringify(lote.clientes)]);
+        await cli.query(sqlUpsertRaw(this.schema, semOpcionais(TABELAS_RAW.clientes)), [JSON.stringify(lote.clientes)]);
       if (lote.pii.length) {
         const { apaga, insere } = sqlsPii(this.schema);
         await cli.query(apaga, [unidade, lote.pii.map(l => l.id_cliente)]);

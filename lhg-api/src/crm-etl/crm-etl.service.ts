@@ -19,9 +19,11 @@ import * as moment from 'moment-timezone';
 import { TenantPoolService } from '../database/tenant-pool.service';
 import { getTenant } from '../tenant/tenant.registry';
 import { CrmEtlConfig, dentroDaJanela, lerConfigCrmEtl } from './crm-etl.config';
-import { Contagens, DestinoCrm, DestinoPg, ExecucaoEtl } from './crm-etl.destino';
+import { Contagens, DestinoCrm, DestinoPg, ExecucaoEtl, LinhaNascimento } from './crm-etl.destino';
 import {
   SQL_CAPACIDADES,
+  SQL_COLABORADORES,
+  SQL_NASCIMENTOS,
   SQL_ITENS,
   SQL_PACOTES_RESERVA,
   SQL_RESERVAS,
@@ -30,6 +32,9 @@ import {
   sqlPessoas,
 } from './crm-etl.sql';
 import {
+  colaboradorRaw,
+  diaMes,
+  LinhaColaborador,
   LinhaEstadia,
   LinhaItem,
   LinhaPacoteReserva,
@@ -88,6 +93,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private recargaAvisada = false;
   /** M1 ausente: avisa uma vez por dia, sem falhar. */
   private piiSemTabelaAvisado: string | null = null;
+  /** Unidade → dia (São Paulo) da última passada F4 (aniversário + colaboradores) ok. */
+  private f4Feito = new Map<string, string>();
 
   /** Relógio (ms); trocado nos testes. */
   relogio: () => number = Date.now;
@@ -158,6 +165,18 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           } catch {
             // já registrado em recarregarReservas(); tenta de novo no próximo ciclo
           }
+        }
+      }
+      // F4 (aniversário e colaboradores) depois das estadias, uma vez por noite por unidade.
+      const diaF4 = moment.tz(agoraMs, 'America/Sao_Paulo').format('YYYY-MM-DD');
+      for (const slug of this.config.unidades) {
+        if (this.f4Feito.get(slug) === diaF4) continue;
+        if (!dentroDaJanela(moment.tz(this.relogio(), 'America/Sao_Paulo').hours(), this.config.janela)) break;
+        try {
+          await this.processarF4(slug);
+          this.f4Feito.set(slug, diaF4);
+        } catch {
+          // já registrado em processarF4(); tenta de novo no próximo ciclo
         }
       }
       // PII depois das estadias de TODAS as unidades (não disputa com elas), uma vez por noite.
@@ -239,6 +258,56 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       this.logger.error(
         `crm_etl.recarga_reservas.erro unidade=${slug} erro=${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`,
       );
+      throw e;
+    }
+  }
+
+  /**
+   * F4: (1) dia/mês do aniversário de TODOS os clientes da unidade com a data
+   * (sincroniza raw.clientes: atualiza quem mudou, limpa quem perdeu); (2) foto
+   * dos colaboradores (raw.colaboradores, só hashes). Cada parte só roda se a
+   * migration do CRM já criou as colunas/tabela; antes disso, nada é lido.
+   * Sem etl_runs; log só com contagens.
+   */
+  async processarF4(slug: string): Promise<void> {
+    const pronto = await this.destino!.prontoF4();
+    if (!pronto.nascimento && !pronto.colaboradores) return;
+    const un = unidadeCrm(slug);
+    const t0 = Date.now();
+    const partes: string[] = [];
+    try {
+      if (pronto.nascimento) {
+        const lidas = await this.pools.queryWithParams<{
+          id_cliente: string;
+          mes_nascimento: number | null;
+          dia_nascimento: number | null;
+        }>(slug, SQL_NASCIMENTOS, []);
+        const linhas: LinhaNascimento[] = [];
+        for (const l of lidas) {
+          const dm = diaMes(l.mes_nascimento, l.dia_nascimento);
+          if (dm.mes_nascimento != null && dm.dia_nascimento != null)
+            linhas.push({ id_cliente: l.id_cliente, mes_nascimento: dm.mes_nascimento, dia_nascimento: dm.dia_nascimento });
+        }
+        const r = await this.destino!.sincronizarNascimentos(slug, linhas);
+        partes.push(`nascimentos=${linhas.length} atualizados=${r.atualizados} limpos=${r.limpos}`);
+      }
+      if (pronto.colaboradores) {
+        const lidos = await this.pools.queryWithParams<LinhaColaborador>(slug, SQL_COLABORADORES, []);
+        // Leitura vazia não "desliga" ninguém (proteção contra leitura parcial).
+        if (!lidos.length) partes.push('colaboradores=0 (nada gravado)');
+        else {
+          const linhas = lidos.map((l) => colaboradorRaw(un, this.config.chave!, l));
+          const r = await this.destino!.gravarColaboradores(slug, linhas);
+          partes.push(
+            `colaboradores=${r.gravados} ativos=${linhas.filter((l) => l.ativo).length} ` +
+              `com_doc=${linhas.filter((l) => l.doc_hash).length} desativados=${r.desativados}`,
+          );
+        }
+      }
+      this.logger.log(`crm_etl.f4 unidade=${slug} ${partes.join(' ')} ms=${Date.now() - t0}`);
+    } catch (e) {
+      const err = e as { code?: string; name?: string };
+      this.logger.error(`crm_etl.f4.erro unidade=${slug} erro=${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`);
       throw e;
     }
   }
