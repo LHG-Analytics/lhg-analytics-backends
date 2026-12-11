@@ -44,7 +44,7 @@ const nova = (nome: string, tipo: string): Coluna => ({ nome, tipo, nulo: true, 
 const hash = [c('doc_hash', 'text', true), c('doc_tipo', 'text', true), c('doc_key_id', 'text', true)];
 
 export const TABELAS_RAW: Record<
-  'estadias' | 'pessoas' | 'clientes' | 'itens' | 'pacotes' | 'reservas' | 'reservasPacotes',
+  'estadias' | 'pessoas' | 'clientes' | 'itens' | 'pacotes' | 'reservas' | 'reservasPacotes' | 'colaboradores',
   TabelaRaw
 > = {
   estadias: {
@@ -117,6 +117,9 @@ export const TABELAS_RAW: Record<
       c('genero', 'text', true), // A1: F/M corrigido pelo 1º nome
       c('genero_fonte', 'text', true), // A1: automo/nome
       c('ano_nascimento', 'integer', true),
+      // Aniversário (F4): só com ano plausível (1920–2010); a data inteira não vem.
+      nova('mes_nascimento', 'smallint'),
+      nova('dia_nascimento', 'smallint'),
       c('cadastro_em', 'timestamptz', true),
     ],
   },
@@ -204,6 +207,26 @@ export const TABELAS_RAW: Record<
       c('valor_catalogo', 'numeric(15,2)', true), // preço ATUAL do catálogo (só referência)
     ],
   },
+  // Colaboradores (F4: exclusão das campanhas). Foto diária por unidade, FORA do
+  // lote das estadias; só hashes (os MESMOS HMAC de raw.clientes e clientes_pii),
+  // sem nome nem documento em claro. Quem some do Automo vira ativo = false.
+  colaboradores: {
+    nome: 'colaboradores',
+    modo: 'upsert',
+    chave: ['unidade', 'id_colaborador'],
+    opcional: true,
+    colunas: [
+      c('unidade', 'text'),
+      c('id_colaborador', 'bigint'), // funcionario.id
+      c('doc_hash', 'text', true), // = raw.clientes.doc_hash
+      c('doc_key_id', 'text', true),
+      c('tel_hash', 'text', true), // HMAC de "TEL:+E164" (= raw.clientes_pii)
+      c('email_hash', 'text', true), // HMAC de "EMAIL:minúsculo"
+      c('hash_key_id', 'text', true),
+      c('ativo', 'boolean'),
+      c('desligado_em', 'date', true), // dataexclusao do funcionário/papel; null se ativo
+    ],
+  },
 };
 
 /** Ordem de gravação dentro da transação. */
@@ -227,6 +250,7 @@ export function ddlRaw(schema: string): string {
     `CREATE INDEX ON ${schema}.reservas_pacotes (unidade, id_reserva);`,
     `CREATE INDEX ON ${schema}.pessoas_estadia (doc_hash) WHERE doc_hash IS NOT NULL;`,
     `CREATE INDEX ON ${schema}.clientes (doc_hash) WHERE doc_hash IS NOT NULL;`,
+    `CREATE INDEX ON ${schema}.colaboradores (doc_hash) WHERE doc_hash IS NOT NULL;`,
     `CREATE TABLE ${schema}.etl_runs (
   id uuid PRIMARY KEY,
   unidade text NOT NULL,
