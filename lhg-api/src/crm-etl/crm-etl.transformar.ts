@@ -357,14 +357,17 @@ export function clienteRaw(
   };
 }
 
-/** Dia e mês do aniversário: os dois válidos, ou os dois null (nunca só um). */
+/** Dia e mês do aniversário: os dois válidos (data possível), ou os dois null (nunca só um). */
 export function diaMes(
   mes: number | string | null | undefined,
   dia: number | string | null | undefined,
 ): { mes_nascimento: number | null; dia_nascimento: number | null } {
   const m = Number(mes);
   const d = Number(dia);
-  const ok = mes != null && dia != null && Number.isInteger(m) && Number.isInteger(d) && m >= 1 && m <= 12 && d >= 1 && d <= 31;
+  // Data possível num ano bissexto (29/02 vale; 31/04 e 30/02 não), como a CHECK do CRM.
+  const ok =
+    mes != null && dia != null && Number.isInteger(m) && Number.isInteger(d) && m >= 1 && m <= 12 && d >= 1 &&
+    d <= new Date(Date.UTC(2000, m, 0)).getUTCDate();
   return ok ? { mes_nascimento: m, dia_nascimento: d } : { mes_nascimento: null, dia_nascimento: null };
 }
 
