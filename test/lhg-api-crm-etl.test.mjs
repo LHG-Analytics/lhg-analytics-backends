@@ -861,6 +861,53 @@ describe("reservas INTRADIA (fora da janela, a cada N min)", () => {
     assert.equal(s.falhasReservas.has("tout"), false); // zera depois de um ok
   });
 
+  test("pacotes: substitui SÓ os das reservas lidas; sem permissão nas tabelas de pacote, não lê nem apaga", async () => {
+    const d = new dst.DestinoMemoria();
+    const { pool, linha } = poolReservas();
+    const orig = pool.queryWithParams;
+    const pac = (id, o = {}) => ({ id_pacote_uso: id, id_reserva: linha.id_reserva, pacote_id: "5", pacote: "EXPERIENCIA", usado: null, excluido: null, valor_catalogo: "100.00", ...o });
+    let pacotes = [pac("900"), pac("901")];
+    pool.query = async () => [{ tem_ordem: true, pode_tabela: false, pode_pacotes: true }];
+    pool.queryWithParams = async (slug, sql, params) => {
+      if (sql.includes("AS id_pacote_uso")) {
+        assert.deepEqual(params, [[Number(linha.id_reserva)]]);
+        return pacotes;
+      }
+      return orig(slug, sql, params);
+    };
+    // pacote de OUTRA reserva já no CRM: não pode ser tocado
+    await d.gravarReservas("tout", [], { linhas: [{ unidade: "tout", id_pacote_uso: "1", id_reserva: "999", pacote_id: "5", pacote: "X", usado_em: null, excluido_em: null, valor_catalogo: null }], idsReservas: ["999"] });
+    const s = new CrmEtlService(pool, d, TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    let agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    const ids = () => d.linhas("reservas_pacotes").map((p) => p.id_pacote_uso).sort();
+    assert.deepEqual(ids(), ["1", "900", "901"]);
+    pacotes = [pac("900")]; // 901 removido no Automo
+    agora += 30 * 60_000;
+    await s.cicloReservas(agora);
+    assert.deepEqual(ids(), ["1", "900"]);
+    // sem permissão: não lê pacote e não apaga nada
+    const semPerm = new CrmEtlService({ ...pool, query: async () => [{ tem_ordem: true, pode_tabela: false, pode_pacotes: false }] }, d, TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    pacotes = [];
+    await semPerm.cicloReservas(agora);
+    assert.deepEqual(ids(), ["1", "900"]);
+  });
+
+  test("clientes das reservas vão para a fila do sob demanda (só com ela ligada)", async () => {
+    const { pool, linha } = poolReservas();
+    const sd = require("../lhg-api/dist/crm-etl/crm-etl.sob-demanda.js");
+    const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    s.fila = new sd.FilaClientesNovos();
+    const agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    assert.deepEqual(s.fila.tirar("tout", 10), []); // fila desligada: não guarda
+    s.fila.ativa = true;
+    await s.cicloReservas(agora + 30 * 60_000);
+    assert.deepEqual(s.fila.tirar("tout", 10), [Number(linha.id_cliente)]);
+  });
+
   test("teto de tempo: passou, as unidades que faltam ficam para a próxima", async () => {
     const { pool } = poolReservas();
     const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT());
@@ -901,6 +948,19 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     const [r] = (await c.query(`SELECT desconto_reserva::text, valor_deposito::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
     assert.deepEqual(r, { desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
     assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
+  });
+
+  test("gravarReservas com pacotes: substitui só os das reservas lidas; sem a tabela de pacotes, grava só as reservas", async () => {
+    const P = (id, res) => ({ unidade: "lush_ipiranga", id_pacote_uso: id, id_reserva: res, pacote_id: "5", pacote: "EXPERIENCIA", usado_em: null, excluido_em: null, valor_catalogo: "100.00" });
+    const e = entrada(cpfGerado(), cpfGerado());
+    const reservas = tr.transformar(e).reservas;
+    await d.gravarReservas("lush_ipiranga", [], { linhas: [P("1", "999")], idsReservas: ["999"] });
+    await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("900", "70"), P("901", "70")], idsReservas: ["70"] });
+    await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("900", "70")], idsReservas: ["70"] });
+    const ids = async () => (await c.query(`SELECT id_pacote_uso::text i FROM ${schema}.reservas_pacotes ORDER BY 1`)).rows.map((r) => r.i);
+    assert.deepEqual(await ids(), ["1", "900"]);
+    await c.query(`DROP TABLE ${schema}.reservas_pacotes`);
+    assert.equal(await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("902", "70")], idsReservas: ["70"] }), 2);
   });
 });
 
