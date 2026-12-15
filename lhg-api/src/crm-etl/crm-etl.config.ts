@@ -15,6 +15,10 @@
  *   CRM_ETL_RECARGA_RESERVAS_DESDE  opcional (YYYY-MM-DD): na janela, relê SÓ raw.reservas criadas ou
  *                            com início desde esta data, uma vez por processo e unidade, sem linha em
  *                            etl_runs (não mexe na marca d'água). Para colunas novas; depois, remover.
+ *   CRM_ETL_RESERVAS_INTERVALO_MIN  carga INTRADIA só de raw.reservas, FORA da janela: a cada N minutos
+ *                            (padrão 30; 0 = desligada; aceita 15 a 240; inválido = desligada, sem
+ *                            desligar o ETL). Relê as reservas criadas ou com início nos últimos 2 dias
+ *                            e as com início nos próximos 90 (pega cancelamento e no-show). Sem etl_runs.
  *   CRM_ETL_DB_CA            certificado raiz do Supabase (prod-ca-2021.crt), em PEM — com "\n"
  *                            no lugar das quebras de linha, ou em base64. Com ele, a conexão com o
  *                            CRM VERIFICA o certificado do servidor; sem ele, só criptografa.
@@ -45,6 +49,8 @@ export interface CrmEtlConfig {
   reprocessarDias: number;
   /** Recarga só de raw.reservas desde esta data (YYYY-MM-DD); null = não há (inválida também não liga). */
   recargaReservasDesde: string | null;
+  /** Minutos entre as cargas intradia de raw.reservas (null = desligada). */
+  reservasIntervaloMin: number | null;
   /** Certificado raiz (PEM) para verificar o servidor do CRM; null = só criptografa. */
   ca: string | null;
   /** Identidade cifrada (raw.clientes_pii): chave AES e unidades; null = PII desligada. */
@@ -86,6 +92,10 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
   const recarga = (env.CRM_ETL_RECARGA_RESERVAS_DESDE ?? '').trim();
   // Inválida não desliga o ETL: só a recarga fica de fora.
   const recargaReservasDesde = /^\d{4}-\d{2}-\d{2}$/.test(recarga) ? recarga : null;
+  const intervaloTxt = (env.CRM_ETL_RESERVAS_INTERVALO_MIN ?? '30').trim();
+  // Inválido (ou 0) só desliga a carga intradia, não o ETL.
+  const intervalo = /^\d+$/.test(intervaloTxt) ? Number(intervaloTxt) : NaN;
+  const reservasIntervaloMin = intervalo >= 15 && intervalo <= 240 ? intervalo : null;
   const ca = lerCa(env.CRM_ETL_DB_CA);
 
   let motivo: string | null = null;
@@ -123,6 +133,7 @@ export function lerConfigCrmEtl(env: NodeJS.ProcessEnv = process.env): CrmEtlCon
     janela: [ji, jf],
     reprocessarDias,
     recargaReservasDesde,
+    reservasIntervaloMin,
     ca: ca === 'invalida' ? null : ca,
     pii: piiMotivo === null && chavePii && chavePii !== 'invalida' ? { chave: chavePii, unidades: unidadesPii } : null,
     piiMotivo,
