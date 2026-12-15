@@ -10,6 +10,10 @@
  *    que não couber numa noite continua na seguinte;
  *  - incremental: uma vez por noite, relê de (marca d'água − N dias) até agora,
  *    para pegar estornos, itens cancelados e ajustes tardios.
+ * FORA da janela, a carga INTRADIA (CRM_ETL_RESERVAS_INTERVALO_MIN, padrão 30
+ * min) relê SÓ as reservas recentes e futuras e faz upsert em raw.reservas
+ * (mesmo SQL, mesma trava por unidade, sem etl_runs), para o CRM ver reservas,
+ * cancelamentos e no-show no mesmo dia.
  * Desligado sem CRM_ETL_DATABASE_URL e sem CRM_DOC_HMAC_KEYS (o lhg-api sobe
  * igual). Log só com unidade, janela, contagens e tempo — nenhum dado pessoal.
  */
@@ -67,6 +71,15 @@ export const CRM_ETL_CONFIG = 'CRM_ETL_CONFIG';
 export const CRM_ETL_INTERVALO_MS = 10 * 60_000;
 /** Marca d'água mais atrasada que isto → histórico (blocos de 1 mês). */
 export const CRM_ETL_ATRASO_BACKFILL_DIAS = 2;
+/** Carga intradia de raw.reservas: confere a cada minuto se já deu o intervalo. */
+export const CRM_ETL_RESERVAS_TICK_MS = 60_000;
+/** Teto de uma carga intradia (todas as unidades); o que passar fica para a próxima. */
+export const CRM_ETL_RESERVAS_TETO_MS = 5 * 60_000;
+/** Falhas seguidas da mesma unidade que viram ALERTA no log. */
+export const CRM_ETL_RESERVAS_ALERTA_FALHAS = 3;
+/** Janela da carga intradia: criadas/iniciadas nos últimos N dias e início até M dias à frente. */
+export const CRM_ETL_RESERVAS_PASSADO_DIAS = 2;
+export const CRM_ETL_RESERVAS_FUTURO_DIAS = 90;
 /** Dicionário de nomes (A1): relido uma vez por dia por unidade. */
 export const CRM_ETL_DICIONARIO_TTL_MS = 24 * 3600_000;
 
@@ -80,6 +93,12 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private destino: DestinoCrm | null = null;
   private timer: NodeJS.Timeout | null = null;
   private rodando = false;
+  private timerReservas: NodeJS.Timeout | null = null;
+  private rodandoReservas = false;
+  /** Início (ms) da última carga intradia de reservas. */
+  private ultimaReservas = 0;
+  /** Unidade → falhas seguidas da carga intradia. */
+  private falhasReservas = new Map<string, number>();
   /** Unidade → dia (São Paulo) do último incremental ok. */
   private incrementalFeito = new Map<string, string>();
   private capacidades = new Map<string, { tem_ordem: boolean; pode_tabela: boolean; pode_pacotes: boolean }>();
@@ -132,17 +151,25 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     }
     this.timer = setInterval(() => void this.ciclo(), CRM_ETL_INTERVALO_MS);
     this.timer.unref();
+    if (this.config.reservasIntervaloMin) {
+      this.logger.log(`crm_etl.reservas_intradia: ATIVO a cada ${this.config.reservasIntervaloMin} min fora da janela`);
+      this.timerReservas = setInterval(() => void this.cicloReservas(), CRM_ETL_RESERVAS_TICK_MS);
+      this.timerReservas.unref();
+    } else {
+      this.logger.log('crm_etl.reservas_intradia: desligada');
+    }
   }
 
   async onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
+    if (this.timerReservas) clearInterval(this.timerReservas);
     await this.destino?.fechar().catch(() => undefined);
     await this.destinoPii?.fechar().catch(() => undefined);
   }
 
   /** Um ciclo do agendador. */
   async ciclo(agoraMs = this.relogio()): Promise<void> {
-    if (this.rodando || !this.destino || !this.config.ativo) return;
+    if (this.rodando || this.rodandoReservas || !this.destino || !this.config.ativo) return;
     const horaSp = moment.tz(agoraMs, 'America/Sao_Paulo').hours();
     if (!dentroDaJanela(horaSp, this.config.janela)) return;
     this.rodando = true;
@@ -232,23 +259,11 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       this.recargaAvisada = true;
       return false;
     }
-    const tenant = getTenant(slug);
-    if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
     const desde = `${this.config.recargaReservasDesde}T00:00:00.000`;
     const ate = moment.tz(agoraMs, unidadeCrm(slug).fuso).format(FMT);
     const t0 = Date.now();
     try {
-      const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [[], desde, ate]);
-      const lote = transformar({
-        tenant,
-        chave: this.config.chave!,
-        estadias: [],
-        pessoas: [],
-        itens: [],
-        reservas,
-        tabelas: new Map(),
-      });
-      const n = await this.destino!.gravarReservas(slug, lote.reservas);
+      const n = await this.lerEGravarReservas(slug, desde, ate);
       this.logger.log(
         `crm_etl.recarga_reservas unidade=${slug} desde=${desde} ate=${ate} reservas=${n} ms=${Date.now() - t0}`,
       );
@@ -259,6 +274,84 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         `crm_etl.recarga_reservas.erro unidade=${slug} erro=${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`,
       );
       throw e;
+    }
+  }
+
+  /** Lê SÓ as reservas criadas ou com início em [desde, ate) e faz upsert em raw.reservas (sem etl_runs). */
+  private async lerEGravarReservas(slug: string, desde: string, ate: string): Promise<number> {
+    const tenant = getTenant(slug);
+    if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
+    const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [[], desde, ate]);
+    const lote = transformar({
+      tenant,
+      chave: this.config.chave!,
+      estadias: [],
+      pessoas: [],
+      itens: [],
+      reservas,
+      tabelas: new Map(),
+    });
+    return this.destino!.gravarReservas(slug, lote.reservas);
+  }
+
+  /**
+   * Carga INTRADIA de raw.reservas (fora da janela da madrugada), a cada
+   * CRM_ETL_RESERVAS_INTERVALO_MIN. Uma de cada vez: nunca sobreposta a ela
+   * mesma nem ao ETL da noite (a gravação ainda usa a trava por unidade do ETL).
+   * Unidade que falhar é tentada de novo uma vez no fim da mesma carga; a
+   * partir de CRM_ETL_RESERVAS_ALERTA_FALHAS falhas seguidas, o log diz ALERTA.
+   * Passou do teto de tempo, as unidades que faltam ficam para a próxima.
+   */
+  async cicloReservas(agoraMs = this.relogio()): Promise<void> {
+    const min = this.config.reservasIntervaloMin;
+    if (!min || this.rodando || this.rodandoReservas || !this.destino || !this.config.ativo) return;
+    if (dentroDaJanela(moment.tz(agoraMs, 'America/Sao_Paulo').hours(), this.config.janela)) return;
+    if (this.ultimaReservas && agoraMs - this.ultimaReservas < min * 60_000) return;
+    this.rodandoReservas = true;
+    this.ultimaReservas = agoraMs;
+    const t0 = this.relogio();
+    try {
+      let falharam: string[] = [];
+      for (const tentativa of [1, 2]) {
+        const fila = tentativa === 1 ? this.config.unidades : falharam;
+        falharam = [];
+        for (const slug of fila) {
+          if (this.relogio() - t0 > CRM_ETL_RESERVAS_TETO_MS) {
+            this.logger.warn(`crm_etl.reservas_intradia.teto unidade=${slug} (fica para a próxima)`);
+            return;
+          }
+          if (!(await this.reservasIntradia(slug, agoraMs, tentativa))) falharam.push(slug);
+        }
+        if (!falharam.length) return;
+      }
+      for (const slug of falharam) {
+        const n = (this.falhasReservas.get(slug) ?? 0) + 1;
+        this.falhasReservas.set(slug, n);
+        if (n >= CRM_ETL_RESERVAS_ALERTA_FALHAS)
+          this.logger.error(`crm_etl.reservas_intradia.ALERTA unidade=${slug} falhas_seguidas=${n}`);
+      }
+    } finally {
+      this.rodandoReservas = false;
+    }
+  }
+
+  /** Uma unidade da carga intradia. Retorna false se falhou (já registrado no log). */
+  private async reservasIntradia(slug: string, agoraMs: number, tentativa: number): Promise<boolean> {
+    const agoraLocal = moment.tz(agoraMs, unidadeCrm(slug).fuso).format(FMT);
+    const desde = somar(agoraLocal, -CRM_ETL_RESERVAS_PASSADO_DIAS, 'days');
+    const ate = somar(agoraLocal, CRM_ETL_RESERVAS_FUTURO_DIAS, 'days');
+    const t0 = Date.now();
+    try {
+      const n = await this.lerEGravarReservas(slug, desde, ate);
+      this.falhasReservas.delete(slug);
+      this.logger.log(`crm_etl.reservas_intradia unidade=${slug} reservas=${n} ms=${Date.now() - t0}`);
+      return true;
+    } catch (e) {
+      // Só a classe/código do erro: a mensagem do driver pode citar valores.
+      const err = e as { code?: string; name?: string };
+      const codigo = `${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`;
+      this.logger.warn(`crm_etl.reservas_intradia.erro unidade=${slug} tentativa=${tentativa} erro=${codigo}`);
+      return false;
     }
   }
 
