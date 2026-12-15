@@ -58,6 +58,7 @@ import {
 } from './crm-etl.pii';
 import { DestinoPii, DestinoPiiPg, ExecucaoPii } from './crm-etl.pii-destino';
 import { SQL_PII_DADOS, SQL_PII_VERSOES } from './crm-etl.sql';
+import { FilaClientesNovos, filaClientesNovos } from './crm-etl.sob-demanda';
 
 /** Token opcional (testes): destino falso da PII. */
 export const CRM_PII_DESTINO = 'CRM_PII_DESTINO';
@@ -114,6 +115,9 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private piiSemTabelaAvisado: string | null = null;
   /** Unidade → dia (São Paulo) da última passada F4 (aniversário + colaboradores) ok. */
   private f4Feito = new Map<string, string>();
+
+  /** Fila da carga sob demanda: os clientes das reservas intradia (só enfileira com ela ligada). */
+  fila: FilaClientesNovos = filaClientesNovos;
 
   /** Relógio (ms); trocado nos testes. */
   relogio: () => number = Date.now;
@@ -263,7 +267,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     const ate = moment.tz(agoraMs, unidadeCrm(slug).fuso).format(FMT);
     const t0 = Date.now();
     try {
-      const n = await this.lerEGravarReservas(slug, desde, ate);
+      const { reservas: n } = await this.lerEGravarReservas(slug, desde, ate, false);
       this.logger.log(
         `crm_etl.recarga_reservas unidade=${slug} desde=${desde} ate=${ate} reservas=${n} ms=${Date.now() - t0}`,
       );
@@ -277,11 +281,27 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     }
   }
 
-  /** Lê SÓ as reservas criadas ou com início em [desde, ate) e faz upsert em raw.reservas (sem etl_runs). */
-  private async lerEGravarReservas(slug: string, desde: string, ate: string): Promise<number> {
+  /**
+   * Lê SÓ as reservas criadas ou com início em [desde, ate) e faz upsert em
+   * raw.reservas (sem etl_runs). Com `comPacotes` (intradia), lê também os
+   * pacotes dessas reservas e os substitui na mesma transação (sem permissão
+   * nas tabelas de pacote, não lê e nada é substituído).
+   */
+  private async lerEGravarReservas(
+    slug: string,
+    desde: string,
+    ate: string,
+    comPacotes: boolean,
+  ): Promise<{ reservas: number; pacotes: number | null; clientes: number[] }> {
     const tenant = getTenant(slug);
     if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
     const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [[], desde, ate]);
+    const pacotesReserva =
+      comPacotes && reservas.length && (await this.capacidadesDe(slug)).pode_pacotes
+        ? await this.pools.queryWithParams<LinhaPacoteReserva>(slug, SQL_PACOTES_RESERVA, [
+            reservas.map((r) => Number(r.id_reserva)),
+          ])
+        : undefined;
     const lote = transformar({
       tenant,
       chave: this.config.chave!,
@@ -290,8 +310,18 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       itens: [],
       reservas,
       tabelas: new Map(),
+      pacotesReserva,
     });
-    return this.destino!.gravarReservas(slug, lote.reservas);
+    const n = await this.destino!.gravarReservas(
+      slug,
+      lote.reservas,
+      pacotesReserva ? { linhas: lote.reservasPacotes, idsReservas: lote.idsReservasComPacotes } : undefined,
+    );
+    return {
+      reservas: n,
+      pacotes: pacotesReserva ? lote.reservasPacotes.length : null,
+      clientes: reservas.map((r) => Number(r.id_cliente)),
+    };
   }
 
   /**
@@ -342,9 +372,13 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     const ate = somar(agoraLocal, CRM_ETL_RESERVAS_FUTURO_DIAS, 'days');
     const t0 = Date.now();
     try {
-      const n = await this.lerEGravarReservas(slug, desde, ate);
+      const r = await this.lerEGravarReservas(slug, desde, ate, true);
       this.falhasReservas.delete(slug);
-      this.logger.log(`crm_etl.reservas_intradia unidade=${slug} reservas=${n} ms=${Date.now() - t0}`);
+      // Cliente novo de reserva futura: vai para a carga sob demanda (descarta quem já está no CRM).
+      this.fila.enfileirar(slug, r.clientes);
+      this.logger.log(
+        `crm_etl.reservas_intradia unidade=${slug} reservas=${r.reservas} pacotes=${r.pacotes ?? 'sem_leitura'} ms=${Date.now() - t0}`,
+      );
       return true;
     } catch (e) {
       // Só a classe/código do erro: a mensagem do driver pode citar valores.
