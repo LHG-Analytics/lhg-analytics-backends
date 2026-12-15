@@ -29,6 +29,12 @@ export interface LinhaNascimento {
   dia_nascimento: number;
 }
 
+/** Pacotes das reservas lidas: substitui os de `idsReservas` por `linhas`. */
+export interface PacotesDasReservas {
+  linhas: LoteRaw['reservasPacotes'];
+  idsReservas: string[];
+}
+
 export interface DestinoCrm {
   /** `ate` da última execução ok da unidade (hora local), ou null se nunca rodou. */
   marcaDagua(unidade: string): Promise<string | null>;
@@ -36,8 +42,10 @@ export interface DestinoCrm {
   /**
    * Recarga SÓ de raw.reservas (upsert), sem linha em etl_runs: não mexe na
    * marca d'água nem dispara o recálculo do CRM. Mesma trava da unidade.
+   * Com `pacotes` (carga intradia), na MESMA transação substitui os pacotes
+   * SÓ das reservas lidas (raw.reservas_pacotes; tabela ausente = pula).
    */
-  gravarReservas(unidade: string, reservas: LoteRaw['reservas']): Promise<number>;
+  gravarReservas(unidade: string, reservas: LoteRaw['reservas'], pacotes?: PacotesDasReservas): Promise<number>;
   /** Colunas OPCIONAIS da tabela que ainda não existem no destino. */
   colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]>;
   /** F4: as colunas do aniversário e a tabela de colaboradores já existem no destino? */
@@ -152,7 +160,7 @@ export class DestinoPg implements DestinoCrm {
     return [...(await this.ausentes(this.pool, TABELAS_RAW[tabela]))];
   }
 
-  async gravarReservas(unidade: string, reservas: LoteRaw['reservas']): Promise<number> {
+  async gravarReservas(unidade: string, reservas: LoteRaw['reservas'], pacotes?: PacotesDasReservas): Promise<number> {
     const cli = await this.pool.connect();
     try {
       await cli.query('BEGIN');
@@ -162,6 +170,17 @@ export class DestinoPg implements DestinoCrm {
       const sql = this.sqlUpsert(semAusentes(t, await this.ausentes(cli, t)));
       for (let i = 0; i < reservas.length; i += LOTE_SQL) {
         await cli.query(sql, [JSON.stringify(reservas.slice(i, i + LOTE_SQL))]);
+      }
+      const tp = TABELAS_RAW.reservasPacotes;
+      if (pacotes && pacotes.idsReservas.length && (await this.existe(cli, tp.nome))) {
+        await cli.query(`DELETE FROM ${this.t(tp.nome)} WHERE unidade = $1 AND id_reserva = ANY($2::bigint[])`, [
+          unidade,
+          pacotes.idsReservas,
+        ]);
+        const sqlP = this.sqlUpsert(semAusentes(tp, await this.ausentes(cli, tp)));
+        for (let i = 0; i < pacotes.linhas.length; i += LOTE_SQL) {
+          await cli.query(sqlP, [JSON.stringify(pacotes.linhas.slice(i, i + LOTE_SQL))]);
+        }
       }
       await cli.query('COMMIT');
       return reservas.length;
@@ -377,11 +396,19 @@ export class DestinoMemoria implements DestinoCrm {
     }
   }
 
-  async gravarReservas(_unidade: string, reservas: LoteRaw['reservas']): Promise<number> {
+  async gravarReservas(unidade: string, reservas: LoteRaw['reservas'], pacotes?: PacotesDasReservas): Promise<number> {
     const t = TABELAS_RAW.reservas;
     const tab = this.tabelas.get(t.nome) ?? new Map<string, Record<string, unknown>>();
     this.upsertMem(tab, t, reservas as unknown as Record<string, unknown>[]);
     this.tabelas.set(t.nome, tab);
+    if (pacotes && pacotes.idsReservas.length) {
+      const tp = TABELAS_RAW.reservasPacotes;
+      const tabP = this.tabelas.get(tp.nome) ?? new Map<string, Record<string, unknown>>();
+      const rs = new Set(pacotes.idsReservas);
+      for (const [chave, l] of tabP) if (l.unidade === unidade && rs.has(l.id_reserva as string)) tabP.delete(chave);
+      this.upsertMem(tabP, tp, pacotes.linhas as unknown as Record<string, unknown>[]);
+      this.tabelas.set(tp.nome, tabP);
+    }
     return reservas.length;
   }
 

@@ -766,6 +766,161 @@ describe("reservas: desconto, categoria reservada e futuras (contrato 09/12)", (
   });
 });
 
+describe("reservas INTRADIA (fora da janela, a cada N min)", () => {
+  const TOUT = (extra = {}) => config({ CRM_ETL_UNIDADES: "tout,liv", CRM_ETL_BACKFILL_DESDE: "2026-12-01", ...extra });
+  const ehReservas = (sql, params) => sql.includes("AS id_reserva") && Array.isArray(params[0]) && params[0].length === 0;
+  function poolReservas(falhar = new Set()) {
+    const pool = poolFalso([]);
+    const linha = { ...entrada(cpfGerado(), cpfGerado()).reservas[0], loc: null, cancelada: "2026-12-15T10:00:00.000", no_show: false };
+    pool.leituras = [];
+    pool.queryWithParams = async (slug, sql, params) => {
+      if (!ehReservas(sql, params)) throw new Error("só reservas na carga intradia");
+      pool.leituras.push({ slug, params });
+      if (falhar.has(slug)) throw Object.assign(new Error("x"), { code: "57014" });
+      return [{ ...linha }];
+    };
+    return { pool, linha };
+  }
+
+  test("config: padrão 30 min; 0, fora de 15–240 ou inválido desligam só a intradia", () => {
+    assert.equal(config().reservasIntervaloMin, 30);
+    assert.equal(config({ CRM_ETL_RESERVAS_INTERVALO_MIN: "60" }).reservasIntervaloMin, 60);
+    for (const v of ["0", "10", "241", "abc", "-5", "30.5"]) {
+      const c = config({ CRM_ETL_RESERVAS_INTERVALO_MIN: v });
+      assert.deepEqual([c.ativo, c.reservasIntervaloMin], [true, null], v);
+    }
+  });
+
+  test("fora da janela: lê SÓ reservas (últimos 2 dias e próximos 90), upsert sem etl_runs, e respeita o intervalo", async () => {
+    const d = new dst.DestinoMemoria();
+    const { pool, linha } = poolReservas();
+    const s = new CrmEtlService(pool, d, TOUT());
+    const agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    assert.deepEqual(pool.leituras.map((l) => l.slug), ["tout", "liv"]);
+    assert.deepEqual(pool.leituras[0].params, [[], "2026-12-13T14:00:00.000", "2027-03-15T14:00:00.000"]);
+    assert.equal(d.runs.length, 0);
+    const r = d.linhas("reservas").find((x) => x.unidade === "tout" && x.id_reserva === linha.id_reserva);
+    assert.ok(r && r.cancelada_em, "grava o cancelamento");
+    await s.cicloReservas(agora + 29 * 60_000); // antes dos 30 min: nada
+    assert.equal(pool.leituras.length, 2);
+    await s.cicloReservas(agora + 30 * 60_000);
+    assert.equal(pool.leituras.length, 4);
+    // idempotente: a mesma reserva continua sendo UMA linha
+    assert.equal(d.linhas("reservas").filter((x) => x.unidade === "tout" && x.id_reserva === linha.id_reserva).length, 1);
+  });
+
+  test("dentro da janela da madrugada, desligada ou com o ETL da noite rodando: não lê nada", async () => {
+    const { pool } = poolReservas();
+    const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT());
+    await s.cicloReservas(ms("2026-12-15T03:00:00-03:00"));
+    const off = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT({ CRM_ETL_RESERVAS_INTERVALO_MIN: "0" }));
+    await off.cicloReservas(ms("2026-12-15T14:00:00-03:00"));
+    const noite = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT());
+    noite.rodando = true;
+    await noite.cicloReservas(ms("2026-12-15T14:00:00-03:00"));
+    assert.equal(pool.leituras.length, 0);
+  });
+
+  test("não se sobrepõe: com uma carga em andamento, a outra não começa", async () => {
+    const { pool } = poolReservas();
+    let soltar;
+    const orig = pool.queryWithParams;
+    pool.queryWithParams = async (...a) => { await new Promise((r) => (soltar = r)); return orig(...a); };
+    const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    const agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    const p1 = s.cicloReservas(agora);
+    await s.cicloReservas(agora + 60 * 60_000); // a 1ª ainda está rodando
+    soltar();
+    await p1;
+    assert.equal(pool.leituras.length, 1);
+  });
+
+  test("falha: tenta de novo 1x no fim da carga, segue com as outras unidades e vira ALERTA após 3 seguidas", async () => {
+    const d = new dst.DestinoMemoria();
+    const falhar = new Set(["tout"]);
+    const { pool } = poolReservas(falhar);
+    const s = new CrmEtlService(pool, d, TOUT());
+    const erros = [];
+    s.logger.error = (m) => erros.push(m);
+    s.logger.warn = () => undefined;
+    let agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    assert.deepEqual(pool.leituras.map((l) => l.slug), ["tout", "liv", "tout"]);
+    assert.ok(d.linhas("reservas").some((x) => x.unidade === "liv"));
+    for (let i = 0; i < 2; i++) { agora += 30 * 60_000; await s.cicloReservas(agora); }
+    assert.equal(erros.length, 1);
+    assert.match(erros[0], /reservas_intradia\.ALERTA unidade=tout falhas_seguidas=3/);
+    assert.doesNotMatch(erros[0], /\d{11}|@/); // só unidade e contagem
+    falhar.clear();
+    agora += 30 * 60_000;
+    await s.cicloReservas(agora);
+    assert.equal(s.falhasReservas.has("tout"), false); // zera depois de um ok
+  });
+
+  test("pacotes: substitui SÓ os das reservas lidas; sem permissão nas tabelas de pacote, não lê nem apaga", async () => {
+    const d = new dst.DestinoMemoria();
+    const { pool, linha } = poolReservas();
+    const orig = pool.queryWithParams;
+    const pac = (id, o = {}) => ({ id_pacote_uso: id, id_reserva: linha.id_reserva, pacote_id: "5", pacote: "EXPERIENCIA", usado: null, excluido: null, valor_catalogo: "100.00", ...o });
+    let pacotes = [pac("900"), pac("901")];
+    pool.query = async () => [{ tem_ordem: true, pode_tabela: false, pode_pacotes: true }];
+    pool.queryWithParams = async (slug, sql, params) => {
+      if (sql.includes("AS id_pacote_uso")) {
+        assert.deepEqual(params, [[Number(linha.id_reserva)]]);
+        return pacotes;
+      }
+      return orig(slug, sql, params);
+    };
+    // pacote de OUTRA reserva já no CRM: não pode ser tocado
+    await d.gravarReservas("tout", [], { linhas: [{ unidade: "tout", id_pacote_uso: "1", id_reserva: "999", pacote_id: "5", pacote: "X", usado_em: null, excluido_em: null, valor_catalogo: null }], idsReservas: ["999"] });
+    const s = new CrmEtlService(pool, d, TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    let agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    const ids = () => d.linhas("reservas_pacotes").map((p) => p.id_pacote_uso).sort();
+    assert.deepEqual(ids(), ["1", "900", "901"]);
+    pacotes = [pac("900")]; // 901 removido no Automo
+    agora += 30 * 60_000;
+    await s.cicloReservas(agora);
+    assert.deepEqual(ids(), ["1", "900"]);
+    // sem permissão: não lê pacote e não apaga nada
+    const semPerm = new CrmEtlService({ ...pool, query: async () => [{ tem_ordem: true, pode_tabela: false, pode_pacotes: false }] }, d, TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    pacotes = [];
+    await semPerm.cicloReservas(agora);
+    assert.deepEqual(ids(), ["1", "900"]);
+  });
+
+  test("clientes das reservas vão para a fila do sob demanda (só com ela ligada)", async () => {
+    const { pool, linha } = poolReservas();
+    const sd = require("../lhg-api/dist/crm-etl/crm-etl.sob-demanda.js");
+    const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT({ CRM_ETL_UNIDADES: "tout" }));
+    s.fila = new sd.FilaClientesNovos();
+    const agora = ms("2026-12-15T14:00:00-03:00");
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    assert.deepEqual(s.fila.tirar("tout", 10), []); // fila desligada: não guarda
+    s.fila.ativa = true;
+    await s.cicloReservas(agora + 30 * 60_000);
+    assert.deepEqual(s.fila.tirar("tout", 10), [Number(linha.id_cliente)]);
+  });
+
+  test("teto de tempo: passou, as unidades que faltam ficam para a próxima", async () => {
+    const { pool } = poolReservas();
+    const s = new CrmEtlService(pool, new dst.DestinoMemoria(), TOUT());
+    s.logger.warn = () => undefined;
+    let agora = ms("2026-12-15T14:00:00-03:00");
+    const orig = pool.queryWithParams;
+    pool.queryWithParams = async (...a) => { const r = await orig(...a); agora += 6 * 60_000; return r; };
+    s.relogio = () => agora;
+    await s.cicloReservas(agora);
+    assert.deepEqual(pool.leituras.map((l) => l.slug), ["tout"]);
+  });
+});
+
 describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
   const schema = `crm_raw_res_${crypto.randomBytes(4).toString("hex")}`;
   let pg, c, d;
@@ -793,6 +948,19 @@ describe("destino Pg: colunas novas de raw.reservas", { skip: !process.env.TEST_
     const [r] = (await c.query(`SELECT desconto_reserva::text, valor_deposito::text, categoria_reservada_id, categoria_reservada, id_estadia::text FROM ${schema}.reservas WHERE id_reserva = 70`)).rows;
     assert.deepEqual(r, { desconto_reserva: "80.00", valor_deposito: "320.00", categoria_reservada_id: 9, categoria_reservada: "PISCINA", id_estadia: "5001" });
     assert.equal((await c.query(`SELECT count(*)::int n FROM ${schema}.etl_runs`)).rows[0].n, antes);
+  });
+
+  test("gravarReservas com pacotes: substitui só os das reservas lidas; sem a tabela de pacotes, grava só as reservas", async () => {
+    const P = (id, res) => ({ unidade: "lush_ipiranga", id_pacote_uso: id, id_reserva: res, pacote_id: "5", pacote: "EXPERIENCIA", usado_em: null, excluido_em: null, valor_catalogo: "100.00" });
+    const e = entrada(cpfGerado(), cpfGerado());
+    const reservas = tr.transformar(e).reservas;
+    await d.gravarReservas("lush_ipiranga", [], { linhas: [P("1", "999")], idsReservas: ["999"] });
+    await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("900", "70"), P("901", "70")], idsReservas: ["70"] });
+    await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("900", "70")], idsReservas: ["70"] });
+    const ids = async () => (await c.query(`SELECT id_pacote_uso::text i FROM ${schema}.reservas_pacotes ORDER BY 1`)).rows.map((r) => r.i);
+    assert.deepEqual(await ids(), ["1", "900"]);
+    await c.query(`DROP TABLE ${schema}.reservas_pacotes`);
+    assert.equal(await d.gravarReservas("lush_ipiranga", reservas, { linhas: [P("902", "70")], idsReservas: ["70"] }), 2);
   });
 });
 
