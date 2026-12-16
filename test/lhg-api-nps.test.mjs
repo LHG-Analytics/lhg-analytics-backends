@@ -214,6 +214,20 @@ const consultaRaiz = (raiz, janela = 120) => {
 };
 
 describe("HMAC e escopo (nps-hmac)", () => {
+  test("NPS_HMAC_KEYS_EXTRA soma chaves às de NPS_HMAC_KEYS; id repetido vale o de NPS_HMAC_KEYS; sozinha também liga", () => {
+    const amb = hmac.lerChavesNpsDoAmbiente({
+      NPS_HMAC_KEYS: `k1:${S1},chat:${SC}:contato`,
+      NPS_HMAC_KEYS_EXTRA: `crm:${ST}:titular,k1:${S2}`,
+    });
+    assert.deepEqual([...amb.chaves.keys()], ["k1", "chat", "crm"]);
+    assert.deepEqual(amb.chaves.get("crm"), { segredo: ST, escopo: "titular" });
+    assert.equal(amb.chaves.get("k1").segredo, S1); // a da variável atual não é trocada pela EXTRA
+    assert.equal(amb.invalidas, 1);
+    assert.deepEqual([...hmac.lerChavesNpsDoAmbiente({ NPS_HMAC_KEYS_EXTRA: `crm:${ST}:titular` }).chaves.keys()], ["crm"]);
+    assert.deepEqual([...hmac.lerChavesNpsDoAmbiente({ NPS_HMAC_KEYS: `k1:${S1}` }).chaves.keys()], ["k1"]);
+    assert.equal(hmac.lerChavesNpsDoAmbiente({}).chaves.size, 0);
+  });
+
   test("NPS_HMAC_KEYS: escopo opcional (padrão nps); id, segredo, escopo ou campos a mais inválidos são ignorados", () => {
     const { chaves, invalidas } = hmac.lerChavesNps(
       ` k1:${S1} , k2:${S2}:nps,chat:${SC}:contato,x y:${S1},k3:curto,k1:${S2},:${S1},k4:${S1}:admin,k5:${S1}:nps:extra`,
@@ -1091,10 +1105,12 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
     assert.equal((await comoChat("/nps/v1/contato?unidade=lush_ipiranga&locacao=abc")).status, 400);
   });
 
-  test("H (chave do LHG CRM, escopo titular) → 200 só com id_cliente e doc_hash; 404 com o motivo; ESCOPO isolado", async () => {
+  test("H (chave do LHG CRM, escopo titular, em NPS_HMAC_KEYS_EXTRA) → 200 só com id_cliente e doc_hash; 404 com o motivo; ESCOPO isolado", async () => {
     const antesNps = process.env.NPS_HMAC_KEYS;
     const antesDoc = process.env.CRM_DOC_HMAC_KEYS;
-    process.env.NPS_HMAC_KEYS = `k1:${S1},chat:${SC}:contato,crm:${ST}:titular`;
+    // a chave do CRM fica SÓ na variável nova; as atuais continuam valendo
+    process.env.NPS_HMAC_KEYS = `k1:${S1},chat:${SC}:contato`;
+    process.env.NPS_HMAC_KEYS_EXTRA = `crm:${ST}:titular`;
     process.env.CRM_DOC_HMAC_KEYS = `doc1:${SD}`;
     try {
       const comoCrm = (cam) => chamar(cam, { id: "crm", seg: ST });
@@ -1119,6 +1135,9 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
       // sem assinatura / assinatura de outra chave → 401
       assert.equal((await fetch(base + cam)).status, 401);
       assert.equal((await chamar(cam, { id: "crm", seg: S1 })).status, 401);
+      // as chaves de NPS_HMAC_KEYS seguem valendo junto com a EXTRA
+      assert.equal((await chamar(caminho(101))).status, 200);
+      assert.equal((await comoChat("/nps/v1/contato?unidade=lush_ipiranga&locacao=8001")).status, 200);
       // sem CRM_DOC_HMAC_KEYS no servidor → 503, sem consultar o banco
       delete process.env.CRM_DOC_HMAC_KEYS;
       const n = pool.chamadas.length;
@@ -1126,6 +1145,7 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
       assert.equal(pool.chamadas.length, n);
     } finally {
       process.env.NPS_HMAC_KEYS = antesNps;
+      delete process.env.NPS_HMAC_KEYS_EXTRA;
       if (antesDoc === undefined) delete process.env.CRM_DOC_HMAC_KEYS;
       else process.env.CRM_DOC_HMAC_KEYS = antesDoc;
     }
