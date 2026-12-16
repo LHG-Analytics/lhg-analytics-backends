@@ -17,9 +17,15 @@
  * As chaves vêm SÓ do ambiente (NPS_HMAC_KEYS="id1:segredo1,id2:segredo2:contato"):
  * duas chaves ativas permitem rotação sem parada. O 3º campo opcional é o
  * ESCOPO: "nps" (padrão: estadia, check-outs, CPF e suítes), "contato" (só o
- * celular, para o Chat LHG) ou "nps_pessoal" (só o nome do hóspede, para o
- * painel interno). Uma chave nunca acessa as rotas de outro escopo (403). O
+ * celular, para o Chat LHG), "nps_pessoal" (só o nome do hóspede, para o
+ * painel interno) ou "titular" (só id_cliente e doc_hash do titular, para o
+ * LHG CRM). Uma chave nunca acessa as rotas de outro escopo (403). O
  * repo é público: nenhum segredo no código, nos testes ou em log.
+ *
+ * NPS_HMAC_KEYS_EXTRA (opcional, MESMO formato) soma chaves às de
+ * NPS_HMAC_KEYS: uma chave nova entra numa variável própria, sem ler nem
+ * reescrever as atuais. Se o mesmo id aparecer nas duas, vale o de
+ * NPS_HMAC_KEYS (o repetido é ignorado, como dentro de uma variável).
  */
 import * as crypto from 'crypto';
 
@@ -32,8 +38,8 @@ const ID_VALIDO = /^[A-Za-z0-9_-]{1,32}$/;
 /** Ator: id pseudônimo do usuário do painel (UUID, id numérico...). */
 export const ATOR_VALIDO = /^[A-Za-z0-9_-]{1,64}$/;
 
-export type EscopoNps = 'nps' | 'contato' | 'nps_pessoal';
-const ESCOPOS: readonly EscopoNps[] = ['nps', 'contato', 'nps_pessoal'];
+export type EscopoNps = 'nps' | 'contato' | 'nps_pessoal' | 'titular';
+const ESCOPOS: readonly EscopoNps[] = ['nps', 'contato', 'nps_pessoal', 'titular'];
 
 export interface ChaveNps {
   segredo: string;
@@ -62,6 +68,14 @@ export function lerChavesNps(bruto: string | undefined): {
     chaves.set(id, { segredo, escopo: escopo as EscopoNps });
   }
   return { chaves, invalidas };
+}
+
+/** As chaves do ambiente: NPS_HMAC_KEYS e, somadas a elas, NPS_HMAC_KEYS_EXTRA. */
+export function lerChavesNpsDoAmbiente(env: NodeJS.ProcessEnv = process.env): {
+  chaves: Map<string, ChaveNps>;
+  invalidas: number;
+} {
+  return lerChavesNps([env.NPS_HMAC_KEYS, env.NPS_HMAC_KEYS_EXTRA].filter(Boolean).join(','));
 }
 
 /** Hash do corpo BRUTO (os bytes exatos recebidos), ou de um texto em UTF-8. */

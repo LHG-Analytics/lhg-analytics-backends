@@ -4,9 +4,12 @@
  * está adiantado; as janelas chegam prontas como parâmetro (ver nps-estadia.ts).
  * Só o Endpoint C devolve um dado pessoal (o celular), e só para o escopo
  * 'contato'; o B diz apenas se ele existe (tem_contato), calculado no banco.
+ * O H devolve só o doc_hash (HMAC) do titular, e só para o escopo 'titular'.
  */
 import { createHash } from 'crypto';
 import { Injectable } from '@nestjs/common';
+import { lerConfigCrmEtl } from '../crm-etl/crm-etl.config';
+import { hashDoc, unidadeCrm } from '../crm-etl/crm-etl.transformar';
 import { TenantPoolService } from '../database/tenant-pool.service';
 import { TenantConfig } from '../tenant/tenant.interfaces';
 import { NpsTentativasService, SituacaoTentativas } from './nps-tentativas.service';
@@ -18,6 +21,7 @@ import {
   ConsultaContato,
   ConsultaEstadia,
   ConsultaRecentes,
+  ConsultaTitular,
   RECENTES_MAX_ITENS,
   celularE164,
   deLocalAutomo,
@@ -137,6 +141,15 @@ export interface RespostaRecentes {
 export type ResultadoContato =
   | { ok: true; celular: string; origem_reserva: string }
   | { ok: false; motivo: 'sem_contato' | 'fora_da_janela' | 'nao_encontrada' };
+
+/**
+ * Endpoint H. doc_hash = o MESMO de raw.clientes (HMAC com a chave ATUAL de
+ * CRM_DOC_HMAC_KEYS); null quando o titular não tem documento válido (balcão,
+ * CPF genérico, passaporte). sem_chave = a env do CRM não está no servidor.
+ */
+export type ResultadoTitular =
+  | { ok: true; id_cliente: string; doc_hash: string | null }
+  | { ok: false; motivo: 'nao_encontrada' | 'fora_da_janela' | 'sem_titular' | 'sem_chave' };
 
 /** Horas como texto local (sem fuso) — não depende do TZ do processo. */
 const LOCAL = `'YYYY-MM-DD"T"HH24:MI:SS.MS'`;
@@ -471,6 +484,42 @@ export const SQL_CONTATO = `
   LEFT JOIN pessoapapel pp ON pp.id = r.id_cliente
   LEFT JOIN pessoa pe ON pe.id = pp.id_pessoa`;
 
+// Endpoint H (titular, para o LHG CRM). A MESMA regra do raw.pessoas_estadia do
+// ETL (crm-etl.transformar): pessoas de col_locacaoapartamento_cliente com
+// cliente, da 1ª perna da cadeia (a raiz, maior n) para a última e, na perna,
+// pela ordem do Automo (nulas por último; a Altana não tem a coluna, por isso o
+// to_jsonb) e pelo id_cliente. O 1º é o titular. A cadeia sobe da locação do
+// check-out até a raiz. Fora da janela, o documento nem é lido (WHERE).
+export const SQL_TITULAR = `
+  WITH RECURSIVE c AS (
+    SELECT id_apartamentostate AS id, id_locacaoorigem AS origem, 0 AS n
+    FROM locacaoapartamento WHERE id_apartamentostate = $1::int
+    UNION ALL
+    SELECT l.id_apartamentostate, l.id_locacaoorigem, c.n + 1
+    FROM locacaoapartamento l JOIN c ON l.id_apartamentostate = c.origem
+    WHERE c.n < 50
+  ), alvo AS (
+    SELECT la.fimocupacaotipo = 'FINALIZADA' AS finalizada,
+           la.fimocupacaotipo = 'FINALIZADA' AND la.datafinaldaocupacao >= $3::timestamp AS liberada
+    FROM locacaoapartamento la
+    JOIN apartamentostate s ON s.id = la.id_apartamentostate
+    JOIN apartamento a ON a.id = s.id_apartamento
+    WHERE la.id_apartamentostate = $1::int AND a.id_categoriaapartamento = ANY($2::int[])
+  )
+  SELECT alvo.finalizada, alvo.liberada, t.id_cliente, t.doc
+  FROM alvo
+  LEFT JOIN LATERAL (
+    SELECT lc.id_cliente::text AS id_cliente, pe.identificador AS doc
+    FROM c
+    JOIN col_locacaoapartamento_cliente lc ON lc.id_locacaoapartamento = c.id
+    JOIN cliente cl ON cl.id = lc.id_cliente
+    LEFT JOIN pessoapapel pp ON pp.id = cl.id
+    LEFT JOIN pessoa pe ON pe.id = pp.id_pessoa
+    WHERE alvo.liberada
+    ORDER BY c.n DESC, (to_jsonb(lc) ->> 'ordem')::bigint NULLS LAST, lc.id_cliente
+    LIMIT 1
+  ) t ON true`;
+
 /**
  * pessoa_ref: opaco (16 hex) e estável para a mesma pessoa na MESMA estadia;
  * muda de uma estadia para outra. Entra só o id interno da pessoa (nada de CPF
@@ -498,6 +547,8 @@ export class NpsService {
   private suitesCache = new Map<string, { ate: number; resposta: RespostaSuites }>();
   /** Relógio do cache (substituível nos testes). */
   agora = () => Date.now();
+  /** Ambiente lido a cada uso do H (trocar a chave no Render vale no próximo deploy). */
+  env = (): NodeJS.ProcessEnv => process.env;
 
   constructor(
     private readonly pool: TenantPoolService,
@@ -733,5 +784,25 @@ export class NpsService {
     const celular = celularE164(l.celular) ?? celularE164(l.telefone1) ?? celularE164(l.telefone2);
     if (!celular || !l.tipo_origem) return { ok: false, motivo: 'sem_contato' };
     return { ok: true, celular, origem_reserva: l.tipo_origem };
+  }
+
+  /**
+   * Endpoint H: id_cliente e doc_hash do titular. O documento só existe em
+   * memória, o tempo do HMAC (as MESMAS funções do ETL: hashDoc/unidadeCrm).
+   */
+  async titular(c: ConsultaTitular): Promise<ResultadoTitular> {
+    // A chave é conferida antes do banco: sem ela, nada é lido.
+    const chave = lerConfigCrmEtl(this.env()).chave;
+    if (!chave) return { ok: false, motivo: 'sem_chave' };
+    const [l] = await this.pool.queryWithParams<{
+      finalizada: boolean;
+      liberada: boolean;
+      id_cliente: string | null;
+      doc: string | null;
+    }>(c.tenant.slug, SQL_TITULAR, [c.locacao, c.tenant.suiteCategoryIds, c.limiteLocal]);
+    if (!l || !l.finalizada) return { ok: false, motivo: 'nao_encontrada' };
+    if (!l.liberada) return { ok: false, motivo: 'fora_da_janela' };
+    if (!l.id_cliente) return { ok: false, motivo: 'sem_titular' };
+    return { ok: true, id_cliente: l.id_cliente, doc_hash: hashDoc(unidadeCrm(c.tenant.slug), chave, l.doc).doc_hash };
   }
 }
