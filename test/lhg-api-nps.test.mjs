@@ -37,6 +37,19 @@ const S1 = segredo();
 const S2 = segredo();
 const SC = segredo(); // chave do Chat LHG (escopo contato)
 const SP = segredo(); // chave do painel interno (escopo nps_pessoal)
+const ST = segredo(); // chave do LHG CRM (escopo titular)
+const SD = segredo(); // CRM_DOC_HMAC_KEYS de TESTE (doc_hash)
+/** CPF FICTÍCIO gerado na hora: 9 dígitos aleatórios + os 2 verificadores. */
+function cpfFicticio() {
+  const d = Array.from({ length: 9 }, (_, i) => (i === 0 ? 1 + crypto.randomInt(9) : crypto.randomInt(10)));
+  for (const n of [9, 10]) {
+    const s = d.reduce((t, x, i) => t + x * (n + 1 - i), 0);
+    const r = (s * 10) % 11;
+    d.push(r === 10 ? 0 : r);
+  }
+  return d.join("");
+}
+const CPF_TITULAR = cpfFicticio();
 // Nomes FICTÍCIOS.
 const NOME_A = "Pessoa Ficticia Alfa";
 const NOME_B = "Pessoa Ficticia Beta";
@@ -166,6 +179,18 @@ function poolFalso() {
           .slice(0, limite);
       }
       if (sql === svc.SQL_CONTATO) return contatos[params[0]] ? [contatos[params[0]]] : [];
+      if (sql === svc.SQL_TITULAR) {
+        // H: 9001 titular com CPF (formatado como no Automo), 9002 sem documento
+        // válido (balcão), 9003 antiga, 9004 TRANSFERIDA, 9005 sem pessoa ligada.
+        const t = {
+          9001: { finalizada: true, liberada: true, id_cliente: "364001", doc: CPF_TITULAR.replace(/^(\d{3})(\d{3})(\d{3})/, "$1.$2.$3-") },
+          9002: { finalizada: true, liberada: true, id_cliente: "364002", doc: "000.000.000-00" },
+          9003: { finalizada: true, liberada: false, id_cliente: null, doc: null },
+          9004: { finalizada: false, liberada: false, id_cliente: null, doc: null },
+          9005: { finalizada: true, liberada: true, id_cliente: null, doc: null },
+        };
+        return t[params[0]] ? [t[params[0]]] : [];
+      }
       throw new Error("SQL inesperado");
     },
   };
@@ -189,6 +214,20 @@ const consultaRaiz = (raiz, janela = 120) => {
 };
 
 describe("HMAC e escopo (nps-hmac)", () => {
+  test("NPS_HMAC_KEYS_EXTRA soma chaves às de NPS_HMAC_KEYS; id repetido vale o de NPS_HMAC_KEYS; sozinha também liga", () => {
+    const amb = hmac.lerChavesNpsDoAmbiente({
+      NPS_HMAC_KEYS: `k1:${S1},chat:${SC}:contato`,
+      NPS_HMAC_KEYS_EXTRA: `crm:${ST}:titular,k1:${S2}`,
+    });
+    assert.deepEqual([...amb.chaves.keys()], ["k1", "chat", "crm"]);
+    assert.deepEqual(amb.chaves.get("crm"), { segredo: ST, escopo: "titular" });
+    assert.equal(amb.chaves.get("k1").segredo, S1); // a da variável atual não é trocada pela EXTRA
+    assert.equal(amb.invalidas, 1);
+    assert.deepEqual([...hmac.lerChavesNpsDoAmbiente({ NPS_HMAC_KEYS_EXTRA: `crm:${ST}:titular` }).chaves.keys()], ["crm"]);
+    assert.deepEqual([...hmac.lerChavesNpsDoAmbiente({ NPS_HMAC_KEYS: `k1:${S1}` }).chaves.keys()], ["k1"]);
+    assert.equal(hmac.lerChavesNpsDoAmbiente({}).chaves.size, 0);
+  });
+
   test("NPS_HMAC_KEYS: escopo opcional (padrão nps); id, segredo, escopo ou campos a mais inválidos são ignorados", () => {
     const { chaves, invalidas } = hmac.lerChavesNps(
       ` k1:${S1} , k2:${S2}:nps,chat:${SC}:contato,x y:${S1},k3:curto,k1:${S2},:${S1},k4:${S1}:admin,k5:${S1}:nps:extra`,
@@ -694,6 +733,44 @@ describe("regras (NpsService, pool falso)", () => {
     assert.deepEqual(await c("9999"), { ok: false, motivo: "nao_encontrada" });
   });
 
+  test("H: id_cliente e o MESMO doc_hash do raw.clientes (ETL); sem documento → null; senão o motivo", async () => {
+    const trf = require("../lhg-api/dist/crm-etl/crm-etl.transformar.js");
+    const pool = poolFalso();
+    const s = servico(pool);
+    s.env = () => ({ CRM_DOC_HMAC_KEYS: `doc1:${SD},doc0:${S1}` });
+    const h = (loc, unidade = "tout") => s.titular(est.lerConsultaTitular({ unidade, locacao: loc }, AGORA_MS).consulta);
+    const esperado = crypto.createHmac("sha256", SD).update(`BR:${CPF_TITULAR}`).digest("hex");
+    // o mesmo hash que o ETL grava em raw.clientes (clienteRaw/hashDoc, chave ATUAL = a 1ª)
+    const doEtl = trf.clienteRaw(trf.unidadeCrm("tout"), { id: "doc1", segredo: SD }, { id_cliente: "364001", id_pessoa: "1", doc: CPF_TITULAR, celular: null, telefone1: null, telefone2: null, email: null, sexo: null, ano_nascimento: null, cadastro_em: null }).doc_hash;
+    assert.equal(doEtl, esperado);
+    assert.deepEqual(await h("9001"), { ok: true, id_cliente: "364001", doc_hash: esperado });
+    assert.deepEqual(await h("9002"), { ok: true, id_cliente: "364002", doc_hash: null }); // balcão: sem hash
+    assert.deepEqual(await h("9003"), { ok: false, motivo: "fora_da_janela" });
+    assert.deepEqual(await h("9004"), { ok: false, motivo: "nao_encontrada" }); // TRANSFERIDA / não finalizada
+    assert.deepEqual(await h("9005"), { ok: false, motivo: "sem_titular" });
+    assert.deepEqual(await h("9999"), { ok: false, motivo: "nao_encontrada" });
+    // parâmetros: locação, categorias da unidade e o limite de 72h (hora local do Automo)
+    const p = pool.chamadas.find((c) => c.sql === svc.SQL_TITULAR).params;
+    assert.equal(p[0], "9001");
+    assert.ok(Array.isArray(p[1]) && p[1].length > 0);
+    assert.equal(p[2], "2026-11-04 12:00:00.000");
+    // sem a chave do CRM: nem consulta o banco
+    const pool2 = poolFalso();
+    const s2 = servico(pool2);
+    s2.env = () => ({});
+    assert.deepEqual(await s2.titular(est.lerConsultaTitular({ unidade: "tout", locacao: "9001" }, AGORA_MS).consulta), { ok: false, motivo: "sem_chave" });
+    assert.equal(pool2.chamadas.length, 0);
+  });
+
+  test("H: leitura da consulta (unidade e locação obrigatórias e válidas)", () => {
+    assert.equal(est.lerConsultaTitular({ unidade: "nao_existe", locacao: "1" }, AGORA_MS).ok, false);
+    assert.equal(est.lerConsultaTitular({ unidade: "tout", locacao: "abc" }, AGORA_MS).ok, false);
+    assert.equal(est.lerConsultaTitular({ unidade: "tout" }, AGORA_MS).ok, false);
+    const r = est.lerConsultaTitular({ unidade: "liv", locacao: "800088" }, AGORA_MS);
+    assert.ok(r.ok);
+    assert.equal(r.consulta.locacao, "800088");
+  });
+
   const D = (raiz, prefixo3) => {
     const r = est.lerConsultaConfirmarCpf({ unidade: "lush_ipiranga", raiz, prefixo3 }, AGORA_MS);
     assert.ok(r.ok, r.erro);
@@ -844,7 +921,7 @@ describe("regras (NpsService, pool falso)", () => {
   });
 
   test("nenhuma query usa o relógio do banco (réplica ~9 min adiantada) e todas são parametrizadas", () => {
-    const todas = [svc.SQL_SUITE, svc.SQL_SUITE_ATUAL_DA_CADEIA, svc.SQL_ATIVA, svc.SQL_ULTIMA_FINALIZADA, svc.SQL_CADEIA, svc.SQL_CHECKOUTS, svc.SQL_CONTATO];
+    const todas = [svc.SQL_SUITE, svc.SQL_SUITE_ATUAL_DA_CADEIA, svc.SQL_ATIVA, svc.SQL_ULTIMA_FINALIZADA, svc.SQL_CADEIA, svc.SQL_CHECKOUTS, svc.SQL_CONTATO, svc.SQL_TITULAR];
     for (const sql of todas) {
       assert.doesNotMatch(sql, /now\(|current_(timestamp|date|time)|localtime|clock_timestamp|statement_timestamp/i);
       assert.match(sql, /\$1/);
@@ -862,6 +939,15 @@ describe("regras (NpsService, pool falso)", () => {
     assert.match(svc.SQL_CONTATO, /pp\.id = r\.id_cliente/);
     assert.match(svc.SQL_CONTATO, /pe\.id = pp\.id_pessoa/);
     assert.match(svc.SQL_CONTATO, /CASE WHEN alvo\.liberada THEN pe\.telefone1 END/);
+    // H: a regra do titular do raw.pessoas_estadia (raiz primeiro, ordem do Automo
+    // com nulas por último, id_cliente), só cliente cadastrado, documento só na
+    // janela e NENHUM contato ou nome lido
+    const t = svc.SQL_TITULAR;
+    assert.match(t, /ORDER BY c\.n DESC, \(to_jsonb\(lc\) ->> 'ordem'\)::bigint NULLS LAST, lc\.id_cliente/);
+    assert.match(t, /JOIN cliente cl ON cl\.id = lc\.id_cliente/);
+    assert.match(t, /WHERE alvo\.liberada/);
+    assert.match(t, /\$3::timestamp/);
+    assert.doesNotMatch(t, /celular|telefone|email|nome/i);
     // D/tem_cpf: comparação NO banco, saída só booleana; genéricos fora; raiz precisa ser raiz
     for (const sql of [svc.SQL_TEM_CPF, svc.SQL_CONFIRMAR_CPF]) {
       assert.doesNotMatch(sql, /now\(|current_(timestamp|date|time)|localtime/i);
@@ -1017,6 +1103,52 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
       assert.equal((await r.json()).motivo, motivo, loc);
     }
     assert.equal((await comoChat("/nps/v1/contato?unidade=lush_ipiranga&locacao=abc")).status, 400);
+  });
+
+  test("H (chave do LHG CRM, escopo titular, em NPS_HMAC_KEYS_EXTRA) → 200 só com id_cliente e doc_hash; 404 com o motivo; ESCOPO isolado", async () => {
+    const antesNps = process.env.NPS_HMAC_KEYS;
+    const antesDoc = process.env.CRM_DOC_HMAC_KEYS;
+    // a chave do CRM fica SÓ na variável nova; as atuais continuam valendo
+    process.env.NPS_HMAC_KEYS = `k1:${S1},chat:${SC}:contato`;
+    process.env.NPS_HMAC_KEYS_EXTRA = `crm:${ST}:titular`;
+    process.env.CRM_DOC_HMAC_KEYS = `doc1:${SD}`;
+    try {
+      const comoCrm = (cam) => chamar(cam, { id: "crm", seg: ST });
+      const cam = "/nps/v1/titular?unidade=tout&locacao=9001";
+      const ok = await comoCrm(cam);
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers.get("cache-control"), "no-store");
+      const esperado = crypto.createHmac("sha256", SD).update(`BR:${CPF_TITULAR}`).digest("hex");
+      assert.deepEqual(await ok.json(), { id_cliente: "364001", doc_hash: esperado });
+      assert.deepEqual(await (await comoCrm("/nps/v1/titular?unidade=tout&locacao=9002")).json(), { id_cliente: "364002", doc_hash: null });
+      for (const [loc, motivo] of [["9003", "fora_da_janela"], ["9004", "nao_encontrada"], ["9005", "sem_titular"], ["9999", "nao_encontrada"]]) {
+        const r = await comoCrm(`/nps/v1/titular?unidade=tout&locacao=${loc}`);
+        assert.equal(r.status, 404, loc);
+        assert.equal((await r.json()).motivo, motivo, loc);
+      }
+      assert.equal((await comoCrm("/nps/v1/titular?unidade=tout&locacao=abc")).status, 400);
+      // escopo: a chave do NPS e a do Chat LHG não leem o H; a do CRM não lê as outras rotas
+      assert.equal((await chamar(cam)).status, 403);
+      assert.equal((await comoChat(cam)).status, 403);
+      assert.equal((await comoCrm("/nps/v1/contato?unidade=lush_ipiranga&locacao=8001")).status, 403);
+      assert.equal((await comoCrm(caminho(101))).status, 403);
+      // sem assinatura / assinatura de outra chave → 401
+      assert.equal((await fetch(base + cam)).status, 401);
+      assert.equal((await chamar(cam, { id: "crm", seg: S1 })).status, 401);
+      // as chaves de NPS_HMAC_KEYS seguem valendo junto com a EXTRA
+      assert.equal((await chamar(caminho(101))).status, 200);
+      assert.equal((await comoChat("/nps/v1/contato?unidade=lush_ipiranga&locacao=8001")).status, 200);
+      // sem CRM_DOC_HMAC_KEYS no servidor → 503, sem consultar o banco
+      delete process.env.CRM_DOC_HMAC_KEYS;
+      const n = pool.chamadas.length;
+      assert.equal((await comoCrm(cam)).status, 503);
+      assert.equal(pool.chamadas.length, n);
+    } finally {
+      process.env.NPS_HMAC_KEYS = antesNps;
+      delete process.env.NPS_HMAC_KEYS_EXTRA;
+      if (antesDoc === undefined) delete process.env.CRM_DOC_HMAC_KEYS;
+      else process.env.CRM_DOC_HMAC_KEYS = antesDoc;
+    }
   });
 
   const postar = (corpo, { id = "k1", seg = S1, assinado, ts = Math.floor(Date.now() / 1000) } = {}) => {
@@ -1201,7 +1333,16 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
       const resto = linha.replace(/minutos=\d+/, "").replace(/itens=\d+/, "").replace(/\d+ms/, "");
       assert.doesNotMatch(resto, /prefix|\b(123|777|999|77)\b/);
     }
-    for (const s of [S1, S2, SC, SP]) assert.ok(!tudo.includes(s));
+    assert.match(tudo, /nps\.titular key=crm unidade=tout locacao=9001 resultado=entregue/);
+    assert.match(tudo, /nps\.titular key=crm unidade=tout locacao=9002 resultado=sem_documento/);
+    assert.match(tudo, /nps\.titular key=crm unidade=tout locacao=9003 resultado=fora_da_janela/);
+    assert.match(tudo, /nps\.titular key=crm unidade=tout locacao=9005 resultado=sem_titular/);
+    assert.match(tudo, /nps\.titular key=crm unidade=tout locacao=9001 resultado=sem_chave/);
+    assert.match(tudo, /nps\.recusado motivo=escopo key=crm rota=contato/);
+    assert.match(tudo, /nps\.recusado motivo=escopo key=chat rota=titular/);
+    // o CPF (com ou sem máscara) nunca vai para o log; o hash também não (64 hex, abaixo)
+    assert.ok(!tudo.includes(CPF_TITULAR) && !tudo.includes(CPF_TITULAR.slice(0, 3) + "."));
+    for (const s of [S1, S2, SC, SP, ST, SD]) assert.ok(!tudo.includes(s));
     assert.doesNotMatch(tudo, /[0-9a-f]{64}/);
     assert.ok(!tudo.includes(E164_FICTICIO) && !tudo.includes("900000001") && !tudo.includes("90000-0001"));
   });

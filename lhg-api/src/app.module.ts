@@ -37,7 +37,7 @@ import { SessoesRevogadasService } from './auth/sessoes-revogadas.service';
     // /consolidated/api/... precisam registrar antes das paramétricas
     // /:unit/api/... (senão ':unit' captura o segmento 'consolidated').
     ConsolidatedModule,
-    // API servidor-a-servidor do NPS LHG (HMAC; desligada sem NPS_HMAC_KEYS).
+    // API servidor-a-servidor do NPS LHG (HMAC; desligada sem NPS_HMAC_KEYS/_EXTRA).
     NpsModule,
     // Job do CRM (Automo → raw do Supabase do CRM); sem rota, desligado sem env.
     CrmEtlModule,

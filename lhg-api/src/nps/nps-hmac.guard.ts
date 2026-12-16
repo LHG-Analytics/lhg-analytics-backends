@@ -1,6 +1,7 @@
 /**
  * Guard das rotas /nps/*: HMAC servidor-a-servidor (ver nps-hmac.ts), no lugar
- * do JWT de usuário. Sem NPS_HMAC_KEYS o módulo fica DESLIGADO (404). Assinatura
+ * do JWT de usuário. Sem chave válida em NPS_HMAC_KEYS nem em NPS_HMAC_KEYS_EXTRA
+ * o módulo fica DESLIGADO (404). Assinatura
  * recusada → o mesmo 401 genérico; chave de outro escopo → 403. O motivo vai só
  * para o log, sem valores.
  */
@@ -15,7 +16,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { EscopoNps, lerChavesNps, verificarNps } from './nps-hmac';
+import { EscopoNps, lerChavesNpsDoAmbiente, verificarNps } from './nps-hmac';
 
 const ESCOPO_KEY = 'npsEscopo';
 /** Escopo exigido pela rota (padrão: 'nps'). */
@@ -30,7 +31,8 @@ export class NpsHmacGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const req = context.switchToHttp().getRequest();
     // Lido a cada uso: trocar a variável no Render vale no próximo deploy.
-    const { chaves } = lerChavesNps(process.env.NPS_HMAC_KEYS);
+    // NPS_HMAC_KEYS + NPS_HMAC_KEYS_EXTRA (chaves novas sem tocar nas atuais).
+    const { chaves } = lerChavesNpsDoAmbiente(process.env);
     const r = verificarNps({
       chaves,
       keyId: req.headers?.['x-lhg-key-id'],

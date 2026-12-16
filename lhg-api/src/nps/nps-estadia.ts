@@ -70,6 +70,14 @@ export interface ConsultaContato {
   limiteLocal: string;
 }
 
+/** Endpoint H (titular): a locação do check-out e a janela de 72h, como no C. */
+export interface ConsultaTitular {
+  tenant: TenantConfig;
+  locacao: string;
+  /** Check-out mais antigo aceito (agora deste servidor − 72h), hora local do Automo. */
+  limiteLocal: string;
+}
+
 export interface ConsultaHospede {
   tenant: TenantConfig;
   raiz: string;
@@ -230,6 +238,18 @@ export function lerConsultaContato(q: Record<string, unknown>, agoraServidorMs: 
   return {
     ok: true,
     consulta: { tenant, locacao, finalidade, limiteLocal: paraLocalAutomo(agoraServidorMs - janelaMs) },
+  };
+}
+
+/** Endpoint H: unidade + locação; a mesma janela do convite (CONTATO_JANELA_H). */
+export function lerConsultaTitular(q: Record<string, unknown>, agoraServidorMs: number): Leitura<ConsultaTitular> {
+  const tenant = getTenant(texto(q.unidade) ?? '');
+  if (!tenant) return { ok: false, erro: 'unidade inválida' };
+  const locacao = texto(q.locacao) ?? '';
+  if (!REF.test(locacao)) return { ok: false, erro: 'locacao inválida' };
+  return {
+    ok: true,
+    consulta: { tenant, locacao, limiteLocal: paraLocalAutomo(agoraServidorMs - CONTATO_JANELA_H * 3_600_000) },
   };
 }
 

@@ -22,6 +22,12 @@
  *   estadia tem um CPF começando pelos 3 dígitos (a regra do D, no banco), para
  *   quem não leu o QR. Até 10 itens, sem nome e sem CPF; 20/min por unidade.
  *   Cada item traz pessoa_ref, papel e ambiguo (a mesma regra do D).
+ * - Endpoint H: GET /nps/v1/titular — id_cliente e doc_hash do TITULAR da
+ *   locação (a regra do raw.pessoas_estadia), SÓ para a chave do LHG CRM
+ *   (escopo 'titular'), para o convite sair 15 min depois do check-out sem
+ *   esperar a carga da madrugada. Mesma janela de 72h do C. O doc_hash é o de
+ *   raw.clientes (CRM_DOC_HMAC_KEYS); o documento nunca sai em claro nem vai
+ *   para o log, e o hash também não vai para o log.
  * - O A também traz pessoas: quantas pessoas da estadia têm CPF aceito.
  * A, B, D, E e G não devolvem dados pessoais.
  */
@@ -53,6 +59,7 @@ import {
   lerConsultaHospede,
   lerConsultaRecentes,
   lerConsultaSuites,
+  lerConsultaTitular,
 } from './nps-estadia';
 import { NpsTentativasService } from './nps-tentativas.service';
 import {
@@ -247,5 +254,29 @@ export class NpsController {
     );
     if (!r.ok) throw new NotFoundException({ motivo: r.motivo });
     return { unidade: consulta.tenant.slug, raiz: consulta.raiz, pessoas: r.pessoas };
+  }
+
+  @Get('titular')
+  @EscopoDaRota('titular')
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Header('Cache-Control', 'no-store')
+  async titular(
+    @Query() q: Record<string, unknown>,
+    @Req() req: any,
+  ): Promise<{ id_cliente: string; doc_hash: string | null }> {
+    const lido = lerConsultaTitular(q, Date.now());
+    if (!lido.ok) throw new BadRequestException(lido.erro);
+    const { consulta } = lido;
+    const r = await this.banco(() => this.nps.titular(consulta));
+    // Auditoria SEM documento e SEM hash: chave, unidade, locação e resultado.
+    this.logger.log(
+      `nps.titular key=${req.npsKeyId} unidade=${consulta.tenant.slug} locacao=${consulta.locacao} ` +
+        `resultado=${r.ok ? (r.doc_hash ? 'entregue' : 'sem_documento') : r.motivo}`,
+    );
+    if (!r.ok) {
+      if (r.motivo === 'sem_chave') throw new ServiceUnavailableException('indisponível');
+      throw new NotFoundException({ motivo: r.motivo });
+    }
+    return { id_cliente: r.id_cliente, doc_hash: r.doc_hash };
   }
 }
