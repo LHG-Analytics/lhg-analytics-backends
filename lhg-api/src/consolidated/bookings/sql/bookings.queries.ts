@@ -9,6 +9,7 @@
 
 import { UnitKey } from '../../database/database.interfaces';
 import { QueryUtilsService } from '@lhg/utils';
+import { sqlComTaxa, TaxasDia } from '../../utils/cambio';
 
 /**
  * Formata data DD/MM/YYYY para YYYY-MM-DD usando QueryUtilsService
@@ -50,7 +51,10 @@ export function getBookingsBigNumbersSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const formattedStart = formatDateForSQL(startDate);
   const formattedEnd = formatDateForSQL(endDate);
   const startTimestamp = `${formattedStart} 00:00:00`;
@@ -61,6 +65,7 @@ export function getBookingsBigNumbersSQL(
       SELECT
         r."id",
         r."id_tipoorigemreserva",
+        r."dataatendimento",
         r."reserva_programada_guia",
         COALESCE(r."valorcontratado", la."valortotalpermanencia") as valor_base,
         COALESCE(r."desconto_reserva", 0) as desconto
@@ -76,19 +81,19 @@ export function getBookingsBigNumbersSQL(
     valores_outros_canais AS (
       SELECT
         rb."id",
-        CASE
+        ${brl(`CASE
           WHEN rb."id_tipoorigemreserva" = 3 AND rb."reserva_programada_guia" = false THEN
             rb.valor_base - rb.desconto
           ELSE
             rb.valor_base
-        END AS valor
+        END`, 'rb."dataatendimento"')} AS valor
       FROM reservas_base rb
       WHERE rb."id_tipoorigemreserva" != 4
     ),
     valores_website AS (
       SELECT
         rb."id",
-        COALESCE(SUM(nl."valor"), 0) AS valor
+        COALESCE(SUM(${brl('nl."valor"', 'rb."dataatendimento"')}), 0) AS valor
       FROM reservas_base rb
       JOIN "novo_lancamento" nl ON rb."id" = nl."id_originado"
       WHERE rb."id_tipoorigemreserva" = 4
@@ -103,7 +108,7 @@ export function getBookingsBigNumbersSQL(
       SELECT "id", valor FROM valores_website
     ),
     vendas_diretas AS (
-      SELECT COALESCE(SUM((sei."precovenda" * sei."quantidade") - COALESCE(v."desconto", 0)), 0) AS total
+      SELECT COALESCE(SUM(${brl('(sei."precovenda" * sei."quantidade") - COALESCE(v."desconto", 0)', 'se."datasaida"')}), 0) AS total
       FROM "saidaestoqueitem" sei
       JOIN "saidaestoque" se ON sei."id_saidaestoque" = se."id"
       JOIN "vendadireta" vd ON se."id" = vd."id_saidaestoque"
@@ -113,7 +118,7 @@ export function getBookingsBigNumbersSQL(
         AND sei."tipoprecovenda" IS NOT NULL
     ),
     locacoes AS (
-      SELECT COALESCE(SUM(la."valortotal"), 0) AS total
+      SELECT COALESCE(SUM(${brl('la."valortotal"', 'ast."datainicio"')}), 0) AS total
       FROM "locacaoapartamento" la
       JOIN "apartamentostate" ast ON la."id_apartamentostate" = ast."id"
       WHERE ast."datainicio" BETWEEN '${startTimestamp}' AND '${endTimestamp}'
@@ -136,7 +141,10 @@ export function getBillingByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const formattedStart = formatDateForSQL(startDate);
   const formattedEnd = formatDateForSQL(endDate);
   const startTimestamp = `${formattedStart} 00:00:00`;
@@ -165,12 +173,12 @@ export function getBillingByDateSQL(
       SELECT
         rb."id",
         DATE(rb."dataatendimento") as date,
-        CASE
+        ${brl(`CASE
           WHEN rb."id_tipoorigemreserva" = 3 AND rb."reserva_programada_guia" = false THEN
             rb.valor_base - rb.desconto
           ELSE
             rb.valor_base
-        END AS valor
+        END`, 'rb."dataatendimento"')} AS valor
       FROM reservas_base rb
       WHERE rb."id_tipoorigemreserva" != 4
     ),
@@ -178,7 +186,7 @@ export function getBillingByDateSQL(
       SELECT
         rb."id",
         DATE(rb."dataatendimento") as date,
-        COALESCE(SUM(nl."valor"), 0) AS valor
+        COALESCE(SUM(${brl('nl."valor"', 'rb."dataatendimento"')}), 0) AS valor
       FROM reservas_base rb
       JOIN "novo_lancamento" nl ON rb."id" = nl."id_originado"
       WHERE rb."id_tipoorigemreserva" = 4
@@ -210,7 +218,10 @@ export function getEcommerceBigNumbersSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const formattedStart = formatDateForSQL(startDate);
   const formattedEnd = formatDateForSQL(endDate);
   const startTimestamp = `${formattedStart} 00:00:00`;
@@ -219,7 +230,8 @@ export function getEcommerceBigNumbersSQL(
   return `
     WITH reservas_website AS (
       SELECT
-        r."id"
+        r."id",
+        r."dataatendimento"
       FROM "reserva" r
       LEFT JOIN "locacaoapartamento" la ON r."id_locacaoapartamento" = la."id_apartamentostate"
       WHERE (
@@ -233,7 +245,7 @@ export function getEcommerceBigNumbersSQL(
     valores_website AS (
       SELECT
         rw."id",
-        COALESCE(SUM(nl."valor"), 0) AS valor
+        COALESCE(SUM(${brl('nl."valor"', 'rw."dataatendimento"')}), 0) AS valor
       FROM reservas_website rw
       JOIN "novo_lancamento" nl ON rw."id" = nl."id_originado"
       WHERE nl."id_contapagarreceber" IS NULL
@@ -244,7 +256,7 @@ export function getEcommerceBigNumbersSQL(
     total_revenue AS (
       SELECT
         COALESCE((
-          SELECT SUM((sei."precovenda" * sei."quantidade") - COALESCE(v."desconto", 0))
+          SELECT SUM(${brl('(sei."precovenda" * sei."quantidade") - COALESCE(v."desconto", 0)', 'se."datasaida"')})
           FROM "saidaestoqueitem" sei
           JOIN "saidaestoque" se ON sei."id_saidaestoque" = se."id"
           JOIN "vendadireta" vd ON se."id" = vd."id_saidaestoque"
@@ -254,7 +266,7 @@ export function getEcommerceBigNumbersSQL(
             AND sei."tipoprecovenda" IS NOT NULL
         ), 0) +
         COALESCE((
-          SELECT SUM(la."valortotal")
+          SELECT SUM(${brl('la."valortotal"', 'ast."datainicio"')})
           FROM "locacaoapartamento" la
           JOIN "apartamentostate" ast ON la."id_apartamentostate" = ast."id"
           WHERE ast."datainicio" BETWEEN '${startTimestamp}' AND '${endTimestamp}'
@@ -277,7 +289,10 @@ export function getEcommerceByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const formattedStart = formatDateForSQL(startDate);
   const formattedEnd = formatDateForSQL(endDate);
   const startTimestamp = `${formattedStart} 00:00:00`;
@@ -303,7 +318,7 @@ export function getEcommerceByDateSQL(
       SELECT
         rw."id",
         DATE(rw."dataatendimento") as date,
-        COALESCE(SUM(nl."valor"), 0) AS valor
+        COALESCE(SUM(${brl('nl."valor"', 'rw."dataatendimento"')}), 0) AS valor
       FROM reservas_website rw
       JOIN "novo_lancamento" nl ON rw."id" = nl."id_originado"
       WHERE nl."id_contapagarreceber" IS NULL

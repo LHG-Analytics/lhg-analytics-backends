@@ -8,6 +8,7 @@
 
 import { UnitKey, UNIT_CONFIGS } from '../../database/database.interfaces';
 import { QueryUtilsService } from '@lhg/utils';
+import { sqlComTaxa, TaxasDia } from '../../utils/cambio';
 
 /**
  * Formata data DD/MM/YYYY para YYYY-MM-DD usando QueryUtilsService
@@ -75,7 +76,10 @@ export function getBigNumbersSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const categoryIds = getCategoryIds(unit);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
@@ -105,21 +109,21 @@ export function getBigNumbersSQL(
     )
     SELECT
       COUNT(*) as total_rentals,
-      COALESCE(SUM(
+      COALESCE(SUM(${brl(`
         COALESCE(CAST(la.valortotalpermanencia AS DECIMAL(15,4)), 0) +
         COALESCE(CAST(la.valortotalocupadicional AS DECIMAL(15,4)), 0) +
         COALESCE(rc.valor_consumo_bruto, 0) -
-        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)
+        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)`, 'la.datainicialdaocupacao')}
       ), 0) as total_all_value,
-      COALESCE(SUM(
+      COALESCE(SUM(${brl(`
         COALESCE(CAST(la.valortotalpermanencia AS DECIMAL(15,4)), 0) +
         COALESCE(CAST(la.valortotalocupadicional AS DECIMAL(15,4)), 0) -
-        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)
+        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)`, 'la.datainicialdaocupacao')}
       ), 0) as total_rental_revenue,
       COALESCE(SUM(
         EXTRACT(EPOCH FROM la.datafinaldaocupacao - la.datainicialdaocupacao)
       ), 0) as total_occupied_time,
-      COALESCE(SUM(CAST(la.gorjeta AS DECIMAL(15,4))), 0) as total_tips
+      COALESCE(SUM(${brl('CAST(la.gorjeta AS DECIMAL(15,4))', 'la.datainicialdaocupacao')}), 0) as total_tips
     FROM locacaoapartamento la
     INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
     INNER JOIN apartamento a ON aps.id_apartamento = a.id
@@ -141,7 +145,10 @@ export function getRevenueByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -155,8 +162,8 @@ export function getRevenueByDateSQL(
           WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
           ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
         END as date,
-        COALESCE(SUM(
-          CAST(sei.precovenda AS DECIMAL(15,4)) * CAST(sei.quantidade AS DECIMAL(15,4))
+        COALESCE(SUM(${brl(`
+          CAST(sei.precovenda AS DECIMAL(15,4)) * CAST(sei.quantidade AS DECIMAL(15,4))`, 'la.datainicialdaocupacao')}
         ), 0) as valor_consumo_bruto
       FROM locacaoapartamento la
       INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
@@ -180,7 +187,7 @@ export function getRevenueByDateSQL(
           WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
           ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
         END as date,
-        COALESCE(SUM(CAST(la.valorliquidolocacao AS DECIMAL)), 0) as daily_revenue
+        COALESCE(SUM(${brl('CAST(la.valorliquidolocacao AS DECIMAL)', 'la.datainicialdaocupacao')}), 0) as daily_revenue
       FROM locacaoapartamento la
       INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
       WHERE la.datainicialdaocupacao >= '${startTimestamp}'
@@ -198,13 +205,13 @@ export function getRevenueByDateSQL(
           WHEN EXTRACT(HOUR FROM sei.datasaidaitem) >= 6 THEN DATE(sei.datasaidaitem)
           ELSE DATE(sei.datasaidaitem - INTERVAL '1 day')
         END as date,
-        COALESCE(SUM(
+        COALESCE(SUM(${brl(`
           (CAST(sei.precovenda AS DECIMAL(15,4)) * CAST(sei.quantidade AS DECIMAL(15,4))) -
           COALESCE((CAST(v.desconto AS DECIMAL(15,4)) /
             NULLIF((SELECT COUNT(*) FROM saidaestoqueitem sei2
                     WHERE sei2.id_saidaestoque = se.id
                     AND sei2.cancelado IS NULL), 0)
-          ), 0)
+          ), 0)`, 'sei.datasaidaitem')}
         ), 0) as daily_sale_direct
       FROM saidaestoque se
       INNER JOIN vendadireta vd ON se.id = vd.id_saidaestoque
@@ -277,7 +284,10 @@ export function getTrevparByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -309,12 +319,12 @@ export function getTrevparByDateSQL(
         WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
         ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
       END as date,
-      COALESCE(SUM(
+      COALESCE(SUM(${brl(`
         COALESCE(CAST(la.valortotalpermanencia AS DECIMAL(15,4)), 0) +
         COALESCE(CAST(la.valortotalocupadicional AS DECIMAL(15,4)), 0) +
         COALESCE(rc.valor_consumo_bruto, 0) -
         COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0) +
-        COALESCE(CAST(la.gorjeta AS DECIMAL(15,4)), 0)
+        COALESCE(CAST(la.gorjeta AS DECIMAL(15,4)), 0)`, 'la.datainicialdaocupacao')}
       ), 0) as total_revenue
     FROM locacaoapartamento la
     INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
@@ -344,7 +354,10 @@ export function getRevparByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -356,10 +369,10 @@ export function getRevparByDateSQL(
         WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
         ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
       END as date,
-      COALESCE(SUM(
+      COALESCE(SUM(${brl(`
         COALESCE(CAST(la.valortotalpermanencia AS DECIMAL(15,4)), 0) +
         COALESCE(CAST(la.valortotalocupadicional AS DECIMAL(15,4)), 0) -
-        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)
+        COALESCE(CAST(la.desconto AS DECIMAL(15,4)), 0)`, 'la.datainicialdaocupacao')}
       ), 0) as daily_rental_revenue
     FROM locacaoapartamento la
     INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
@@ -475,7 +488,10 @@ export function getSaleDirectSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -491,11 +507,11 @@ export function getSaleDirectSQL(
     FROM (
       SELECT
         se.id as venda_id,
-        CAST(sei.precovenda AS DECIMAL(15,4)) * CAST(sei.quantidade AS DECIMAL(15,4)) as receita_item,
-        COALESCE(CAST(v.desconto AS DECIMAL(15,4)), 0) /
+        ${brl('CAST(sei.precovenda AS DECIMAL(15,4)) * CAST(sei.quantidade AS DECIMAL(15,4))', 'sei.datasaidaitem')} as receita_item,
+        ${brl(`COALESCE(CAST(v.desconto AS DECIMAL(15,4)), 0) /
           NULLIF((SELECT COUNT(*) FROM saidaestoqueitem sei2
                   WHERE sei2.id_saidaestoque = se.id
-                  AND sei2.cancelado IS NULL), 0) as desconto_proporcional
+                  AND sei2.cancelado IS NULL), 0)`, 'sei.datasaidaitem')} as desconto_proporcional
       FROM saidaestoque se
       INNER JOIN vendadireta vd ON se.id = vd.id_saidaestoque
       INNER JOIN saidaestoqueitem sei ON se.id = sei.id_saidaestoque
