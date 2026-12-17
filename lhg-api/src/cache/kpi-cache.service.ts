@@ -327,6 +327,36 @@ export class KpiCacheService implements OnModuleInit, OnModuleDestroy {
     this.logger.debug(`Cache cleanup: removidas ${toRemove} entradas antigas`);
   }
 
+  /**
+   * Apaga SÓ o cache do Consolidado: a unit "consolidated" e as
+   * "consolidated_<unidade>". O cache das unidades fica intacto (limpar tudo
+   * logo depois de um deploy já derrubou a produção). Usado quando muda um
+   * cálculo só do consolidado, como a conversão do LIV.
+   */
+  async invalidateConsolidado(): Promise<number> {
+    // "kpi:consolidated" casa "kpi:consolidated:…" e "kpi:consolidated_<unidade>:…".
+    const logicalPrefix = `${CACHE_KEY_PREFIX}:consolidated`;
+    let count = 0;
+    if (this.useRedis()) {
+      try {
+        const keys = await this.scanKeys(`${this.rk(logicalPrefix)}*`);
+        if (keys.length) count = await this.client!.unlink(...keys);
+        this.logger.log(`Invalidadas ${count} entradas (Redis) do consolidado`);
+        return count;
+      } catch (err) {
+        this.logRedisFallback('invalidateConsolidado', err);
+      }
+    }
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(`${logicalPrefix}:`) || key.startsWith(`${logicalPrefix}_`)) {
+        this.cache.delete(key);
+        count++;
+      }
+    }
+    this.logger.log(`Invalidadas ${count} entradas do consolidado`);
+    return count;
+  }
+
   async invalidateUnit(unit: string, service?: ServiceType): Promise<number> {
     const logicalPrefix = service
       ? `${CACHE_KEY_PREFIX}:${unit}:${SERVICE_PREFIXES[service]}:`
