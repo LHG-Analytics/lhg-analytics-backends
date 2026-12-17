@@ -8,6 +8,7 @@
 
 import { UnitKey } from '../../database/database.interfaces';
 import { QueryUtilsService } from '@lhg/utils';
+import { sqlComTaxa, TaxasDia } from '../../utils/cambio';
 
 // Configuração de tipos de produtos A&B por unidade
 export interface UnitABConfig {
@@ -135,7 +136,10 @@ export function getRestaurantBigNumbersSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const abProductIds = getAbProductIds(unit);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
@@ -146,6 +150,7 @@ export function getRestaurantBigNumbersSQL(
     WITH vendas_por_locacao AS (
       SELECT
         la.id_apartamentostate,
+        la.datainicialdaocupacao as ci,
         so.id as id_saidaestoque,
         COALESCE(SUM(soi.precovenda * soi.quantidade), 0) as total_gross,
         COALESCE(v.desconto, 0) as desconto,
@@ -168,13 +173,13 @@ export function getRestaurantBigNumbersSQL(
       WHERE la.datainicialdaocupacao >= '${startTimestamp}'::timestamp
         AND la.datainicialdaocupacao <= '${endTimestamp}'::timestamp
         AND la.fimocupacaotipo = 'FINALIZADA'
-      GROUP BY la.id_apartamentostate, so.id, v.desconto
+      GROUP BY la.id_apartamentostate, la.datainicialdaocupacao, so.id, v.desconto
     )
     SELECT
       COALESCE(SUM(
         CASE
           WHEN ab_total > 0 THEN
-            ab_total - (desconto * ab_total / NULLIF(total_gross, 0))
+            ${brl('ab_total - (desconto * ab_total / NULLIF(total_gross, 0))', 'ci')}
           ELSE 0
         END
       ), 0) as total_ab_value,
@@ -194,7 +199,10 @@ export function getTotalSalesAndRevenueSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -204,9 +212,9 @@ export function getTotalSalesAndRevenueSQL(
     WITH vendas_em_locacoes AS (
       -- Receita de vendas (todos os produtos) dentro de locações
       SELECT
-        COALESCE(SUM(
+        COALESCE(SUM(${brl(`
           (soi.precovenda * soi.quantidade) *
-          (1 - COALESCE(v.desconto, 0) / NULLIF(so_total.total_bruto, 0))
+          (1 - COALESCE(v.desconto, 0) / NULLIF(so_total.total_bruto, 0))`, 'la.datainicialdaocupacao')}
         ), 0) as total_sales_revenue
       FROM locacaoapartamento la
       INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
@@ -228,7 +236,7 @@ export function getTotalSalesAndRevenueSQL(
     ),
     receita_locacoes AS (
       -- Receita total de locações (valortotal já inclui consumo)
-      SELECT COALESCE(SUM(la.valortotal), 0) as total_rentals_revenue
+      SELECT COALESCE(SUM(${brl('la.valortotal', 'la.datainicialdaocupacao')}), 0) as total_rentals_revenue
       FROM locacaoapartamento la
       INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
       WHERE la.datainicialdaocupacao >= '${startTimestamp}'::timestamp
@@ -237,8 +245,8 @@ export function getTotalSalesAndRevenueSQL(
     ),
     vendas_diretas AS (
       -- Receita de vendas diretas (fora de locações)
-      SELECT COALESCE(SUM(
-        COALESCE(soi_total.total_bruto, 0) - COALESCE(v.desconto, 0)
+      SELECT COALESCE(SUM(${brl(`
+        COALESCE(soi_total.total_bruto, 0) - COALESCE(v.desconto, 0)`, 'so.datasaida')}
       ), 0) as total_direct_sales_revenue
       FROM vendadireta vd
       INNER JOIN saidaestoque so ON so.id = vd.id_saidaestoque
@@ -268,7 +276,10 @@ export function getRevenueAbByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const abProductIds = getAbProductIds(unit);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
@@ -281,9 +292,9 @@ export function getRevenueAbByDateSQL(
         WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
         ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
       END as date,
-      COALESCE(SUM(
+      COALESCE(SUM(${brl(`
         (soi.precovenda * soi.quantidade) *
-        (1 - COALESCE(v.desconto, 0) / NULLIF(so_total.total_bruto, 0))
+        (1 - COALESCE(v.desconto, 0) / NULLIF(so_total.total_bruto, 0))`, 'la.datainicialdaocupacao')}
       ), 0) as total_ab_value
     FROM locacaoapartamento la
     INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
@@ -322,7 +333,10 @@ export function getTotalRevenueByDateSQL(
   unit: UnitKey,
   startDate: string,
   endDate: string,
+  /** Taxas do LIV (USD→BRL por dia comercial); sem elas, na moeda da unidade. */
+  fx?: TaxasDia,
 ): string {
+  const brl = (expr: string, col: string) => sqlComTaxa(expr, col, fx);
   const { startTimestamp, endTimestamp } = getDateRangeWithCutoff(
     startDate,
     endDate,
@@ -339,7 +353,7 @@ export function getTotalRevenueByDateSQL(
           WHEN EXTRACT(HOUR FROM la.datainicialdaocupacao) >= 6 THEN DATE(la.datainicialdaocupacao)
           ELSE DATE(la.datainicialdaocupacao - INTERVAL '1 day')
         END as date,
-        la.valortotal as valor
+        ${brl('la.valortotal', 'la.datainicialdaocupacao')} as valor
       FROM locacaoapartamento la
       INNER JOIN apartamentostate aps ON la.id_apartamentostate = aps.id
       WHERE la.datainicialdaocupacao >= '${startTimestamp}'::timestamp
@@ -354,7 +368,8 @@ export function getTotalRevenueByDateSQL(
           WHEN EXTRACT(HOUR FROM so.datasaida) >= 6 THEN DATE(so.datasaida)
           ELSE DATE(so.datasaida - INTERVAL '1 day')
         END as date,
-        COALESCE(SUM(soi.precovenda * soi.quantidade), 0) - COALESCE(v.desconto, 0) as valor
+        COALESCE(SUM(${brl('soi.precovenda * soi.quantidade', 'so.datasaida')}), 0) -
+          ${brl('COALESCE(v.desconto, 0)', 'MIN(so.datasaida)')} as valor
       FROM vendadireta vd
       INNER JOIN saidaestoque so ON so.id = vd.id_saidaestoque
       LEFT JOIN saidaestoqueitem soi ON soi.id_saidaestoque = so.id AND soi.cancelado IS NULL
