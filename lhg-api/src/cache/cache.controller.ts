@@ -115,6 +115,23 @@ export class CacheController {
     };
   }
 
+  /**
+   * Invalida SÓ o cache do Consolidado (o das unidades fica). Necessário
+   * porque o warmup do consolidado usa getOrCalculate e não regrava uma chave
+   * que ainda está válida: depois de mudar um cálculo só do consolidado, o
+   * número velho ficaria até 12 h. Não reaquece: o próximo pedido (ou warmup)
+   * calcula de novo.
+   */
+  @Post('clear-consolidated')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Limpa SÓ o cache do Consolidado (as unidades ficam)' })
+  async clearConsolidated(): Promise<{ cleared: number; timestamp: string }> {
+    const cleared = await this.cacheService.invalidateConsolidado();
+    this.logger.log(`Cache do consolidado invalidado sob demanda: ${cleared} chaves.`);
+    return { cleared, timestamp: new Date().toISOString() };
+  }
+
   private buildPeriods(): PeriodoDoWarmup[] {
     return periodosDoWarmup(moment.tz('America/Sao_Paulo'));
   }
