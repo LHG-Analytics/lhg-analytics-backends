@@ -4,7 +4,17 @@
  * substitui os 6 warmups individuais dos backends por unidade.
  * Endpoints públicos, como nos backends atuais (chamados pelo GitHub Actions).
  */
-import { Controller, Get, HttpCode, HttpStatus, Logger, Post } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Logger,
+  NotFoundException,
+  Post,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ModuleRef } from '@nestjs/core';
 import * as moment from 'moment-timezone';
@@ -15,6 +25,7 @@ import { allTenants } from '../tenant/tenant.registry';
 import { TenantConfig } from '../tenant/tenant.interfaces';
 import { CachePeriodEnum, ServiceType } from './cache.interfaces';
 import { KpiCacheService } from './kpi-cache.service';
+import { CACHE_ADMIN_HEADER, conferirTokenCache } from './cache-admin-token';
 import { RestaurantService } from '../restaurant/restaurant.service';
 import { GovernanceService } from '../governance/governance.service';
 import { BookingsService } from '../bookings/bookings.service';
@@ -89,12 +100,13 @@ export class CacheController {
   @Public()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Limpa TODO o cache do ambiente e reaquece em background' })
-  async clearCache(): Promise<{
+  async clearCache(@Headers(CACHE_ADMIN_HEADER) token?: string): Promise<{
     cleared: number;
     namespace: string;
     rewarming: boolean;
     timestamp: string;
   }> {
+    this.exigirAdmin(token, 'clear');
     const before = await this.cacheService.getDetailedStatus();
     // Usa a contagem REAL devolvida pelo clearAll (e não o total do status): se o
     // UNLINK falhar, o número reflete isso em vez de dar um falso positivo.
@@ -126,10 +138,27 @@ export class CacheController {
   @Public()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Limpa SÓ o cache do Consolidado (as unidades ficam)' })
-  async clearConsolidated(): Promise<{ cleared: number; timestamp: string }> {
+  async clearConsolidated(
+    @Headers(CACHE_ADMIN_HEADER) token?: string,
+  ): Promise<{ cleared: number; timestamp: string }> {
+    this.exigirAdmin(token, 'clear-consolidated');
     const cleared = await this.cacheService.invalidateConsolidado();
     this.logger.log(`Cache do consolidado invalidado sob demanda: ${cleared} chaves.`);
     return { cleared, timestamp: new Date().toISOString() };
+  }
+
+  /**
+   * As rotas que APAGAM cache exigem o X-Cache-Admin-Token (ver
+   * cache-admin-token.ts). O @Public() só dispensa o JWT do painel; quem
+   * protege a rota é o token. Sem CACHE_ADMIN_TOKEN no ambiente, a rota fica
+   * desligada (404). O log nunca mostra o valor.
+   */
+  private exigirAdmin(token: string | undefined, rota: string): void {
+    const r = conferirTokenCache(token);
+    if (r === 'ok') return;
+    this.logger.warn(`cache.${rota}.recusado motivo=${r}`);
+    if (r === 'sem_config') throw new NotFoundException();
+    throw new UnauthorizedException('Não autorizado');
   }
 
   private buildPeriods(): PeriodoDoWarmup[] {
