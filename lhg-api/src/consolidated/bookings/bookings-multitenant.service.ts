@@ -155,46 +155,54 @@ export class BookingsMultitenantService {
     try {
       // Executa todas as queries em paralelo para a unidade (atual + anterior + mês atual)
       // Limita a 5 queries simultâneas por unidade para evitar sobrecarga
+      // LIV: taxas USD→BRL por dia comercial (app.cambio_dia do CRM), aplicadas
+      // registro a registro dentro do SQL. Nas outras unidades, undefined.
+      const [fx, fxAnterior, fxMes] = await Promise.all([
+        this.currencyConversionService.taxasDoPeriodo(unit, startDate, endDate),
+        this.currencyConversionService.taxasDoPeriodo(unit, previousStart, previousEnd),
+        this.currencyConversionService.taxasDoPeriodo(unit, monthStart, monthEnd),
+      ]);
+
       const queryTasks = [
         () =>
           this.databaseService.query(
             unit,
-            getBookingsBigNumbersSQL(unit, startDate, endDate),
+            getBookingsBigNumbersSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getBookingsBigNumbersSQL(unit, previousStart, previousEnd),
+            getBookingsBigNumbersSQL(unit, previousStart, previousEnd, fxAnterior),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getBookingsBigNumbersSQL(unit, monthStart, monthEnd),
+            getBookingsBigNumbersSQL(unit, monthStart, monthEnd, fxMes),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getBillingByDateSQL(unit, startDate, endDate),
+            getBillingByDateSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getEcommerceBigNumbersSQL(unit, startDate, endDate),
+            getEcommerceBigNumbersSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getEcommerceBigNumbersSQL(unit, previousStart, previousEnd),
+            getEcommerceBigNumbersSQL(unit, previousStart, previousEnd, fxAnterior),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getEcommerceBigNumbersSQL(unit, monthStart, monthEnd),
+            getEcommerceBigNumbersSQL(unit, monthStart, monthEnd, fxMes),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getEcommerceByDateSQL(unit, startDate, endDate),
+            getEcommerceByDateSQL(unit, startDate, endDate, fx),
           ),
       ];
 
@@ -215,21 +223,6 @@ export class BookingsMultitenantService {
       let totalValue = parseFloat(bn.total_booking_value) || 0;
       let totalRevenue = parseFloat(bn.total_revenue) || 0;
 
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const endDateObj = this.dateUtilsService.parseDate(endDate);
-        totalValue = await this.currencyConversionService.convertUsdToBrl(
-          totalValue,
-          unit,
-          endDateObj,
-        );
-        totalRevenue = await this.currencyConversionService.convertUsdToBrl(
-          totalRevenue,
-          unit,
-          endDateObj,
-        );
-      }
-
       const bigNumbers: UnitBookingsBigNumbers = {
         totalValue,
         totalBookings: parseInt(bn.total_bookings) || 0,
@@ -242,21 +235,6 @@ export class BookingsMultitenantService {
       let totalValuePrev = parseFloat(bnPrev.total_booking_value) || 0;
       let totalRevenuePrev = parseFloat(bnPrev.total_revenue) || 0;
 
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const previousEndObj = this.dateUtilsService.parseDate(previousEnd);
-        totalValuePrev = await this.currencyConversionService.convertUsdToBrl(
-          totalValuePrev,
-          unit,
-          previousEndObj,
-        );
-        totalRevenuePrev = await this.currencyConversionService.convertUsdToBrl(
-          totalRevenuePrev,
-          unit,
-          previousEndObj,
-        );
-      }
-
       const bigNumbersPrevious: UnitBookingsBigNumbers = {
         totalValue: totalValuePrev,
         totalBookings: parseInt(bnPrev.total_bookings) || 0,
@@ -266,25 +244,8 @@ export class BookingsMultitenantService {
       // Processa BigNumbers do mês atual (para forecast)
       const bnMonthly = bigNumbersMonthlyResult.rows[0] || {};
 
-      let totalValueMonthly = parseFloat(bnMonthly.total_booking_value) || 0;
-      let totalRevenueMonthly = parseFloat(bnMonthly.total_revenue) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const monthEndObj = this.dateUtilsService.parseDate(monthEnd);
-        totalValueMonthly =
-          await this.currencyConversionService.convertUsdToBrl(
-            totalValueMonthly,
-            unit,
-            monthEndObj,
-          );
-        totalRevenueMonthly =
-          await this.currencyConversionService.convertUsdToBrl(
-            totalRevenueMonthly,
-            unit,
-            monthEndObj,
-          );
-      }
+      const totalValueMonthly = parseFloat(bnMonthly.total_booking_value) || 0;
+      const totalRevenueMonthly = parseFloat(bnMonthly.total_revenue) || 0;
 
       const bigNumbersMonthly: UnitBookingsBigNumbers = {
         totalValue: totalValueMonthly,
@@ -295,17 +256,7 @@ export class BookingsMultitenantService {
       // Processa Ecommerce atual
       const ecom = ecommerceBigNumbersResult.rows[0] || {};
 
-      let ecommerceValue = parseFloat(ecom.total_ecommerce_value) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const endDateObj = this.dateUtilsService.parseDate(endDate);
-        ecommerceValue = await this.currencyConversionService.convertUsdToBrl(
-          ecommerceValue,
-          unit,
-          endDateObj,
-        );
-      }
+      const ecommerceValue = parseFloat(ecom.total_ecommerce_value) || 0;
 
       const ecommerce: UnitBookingsEcommerce = {
         totalValue: ecommerceValue,
@@ -315,18 +266,7 @@ export class BookingsMultitenantService {
       // Processa Ecommerce anterior
       const ecomPrev = ecommerceBigNumbersPrevResult.rows[0] || {};
 
-      let ecommerceValuePrev = parseFloat(ecomPrev.total_ecommerce_value) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const previousEndObj = this.dateUtilsService.parseDate(previousEnd);
-        ecommerceValuePrev =
-          await this.currencyConversionService.convertUsdToBrl(
-            ecommerceValuePrev,
-            unit,
-            previousEndObj,
-          );
-      }
+      const ecommerceValuePrev = parseFloat(ecomPrev.total_ecommerce_value) || 0;
 
       const ecommercePrevious: UnitBookingsEcommerce = {
         totalValue: ecommerceValuePrev,
@@ -336,19 +276,8 @@ export class BookingsMultitenantService {
       // Processa Ecommerce do mês atual (para forecast)
       const ecomMonthly = ecommerceBigNumbersMonthlyResult.rows[0] || {};
 
-      let ecommerceValueMonthly =
+      const ecommerceValueMonthly =
         parseFloat(ecomMonthly.total_ecommerce_value) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const monthEndObj = this.dateUtilsService.parseDate(monthEnd);
-        ecommerceValueMonthly =
-          await this.currencyConversionService.convertUsdToBrl(
-            ecommerceValueMonthly,
-            unit,
-            monthEndObj,
-          );
-      }
 
       const ecommerceMonthly: UnitBookingsEcommerce = {
         totalValue: ecommerceValueMonthly,
@@ -361,14 +290,6 @@ export class BookingsMultitenantService {
       for (const row of billingByDateResult.rows) {
         const dateKey = this.dateUtilsService.formatDateKey(row.date);
         let value = parseFloat(row.total_value) || 0;
-        if (unit === 'liv') {
-          const rowDate = new Date(row.date);
-          value = await this.currencyConversionService.convertUsdToBrl(
-            value,
-            unit,
-            rowDate,
-          );
-        }
         billingByDate.set(dateKey, value);
         bookingsByDate.set(dateKey, parseInt(row.total_bookings) || 0);
       }
@@ -378,14 +299,6 @@ export class BookingsMultitenantService {
       for (const row of ecommerceByDateResult.rows) {
         const dateKey = this.dateUtilsService.formatDateKey(row.date);
         let value = parseFloat(row.total_value) || 0;
-        if (unit === 'liv') {
-          const rowDate = new Date(row.date);
-          value = await this.currencyConversionService.convertUsdToBrl(
-            value,
-            unit,
-            rowDate,
-          );
-        }
         ecommerceBillingByDate.set(dateKey, value);
         ecommerceBookingsByDate.set(dateKey, parseInt(row.total_bookings) || 0);
       }
