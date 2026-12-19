@@ -191,6 +191,16 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
         nome: a.name,
         admin: true,
         hubAdmin: false,
+        opcoesNps: {
+          papeis: ['admin', 'gerente', 'recepcao'],
+          unidades: [
+            'tout',
+            'lush-ipiranga',
+            'lush-lapa',
+            'altana',
+            'andar-de-cima',
+          ],
+        },
       });
       expect(ra.headers['cache-control']).toBe('no-store');
       const rg = await chamar('get', '/eu', await tokenDo(g.email)).expect(200);
@@ -366,6 +376,44 @@ describe('2g: admin do HUB por Bearer (/oidc/hub/admin/*)', () => {
   });
 
   describe('sistemas em DELTA', () => {
+    it("perfil 'admin' do NPS: ADMIN/LHG SEM hub-admin → 403 HUB_ADMIN_REQUIRED (ficha e convite), nada gravado; 'gerente' passa", async () => {
+      await db.system.upsert({
+        where: { key: 'nps' },
+        create: { key: 'nps', name: 'NPS' },
+        update: {},
+      });
+      const a = await admin('nps-admin');
+      const alvo = await pessoa('nps-alvo');
+      const tk = await tokenDo(a.email);
+      const ficha = await chamar(
+        'put',
+        `/pessoas/${alvo.publicId}/sistemas`,
+        tk,
+        {
+          conceder: ['nps'],
+          nps: { papel: 'admin' },
+        },
+      ).expect(403);
+      expect(ficha.body.code).toBe('HUB_ADMIN_REQUIRED');
+      const conv = await chamar('post', '/convites', tk, {
+        email: `nps-conv-${++n}@example.invalid`,
+        sistemas: ['nps'],
+        validade: '7',
+        nps: { papel: 'admin' },
+      }).expect(403);
+      expect(conv.body.code).toBe('HUB_ADMIN_REQUIRED');
+      expect(
+        await db.systemAccess.count({
+          where: { userId: alvo.id, systemKey: 'nps' },
+        }),
+      ).toBe(0);
+      const ok = await chamar('put', `/pessoas/${alvo.publicId}/sistemas`, tk, {
+        conceder: ['nps'],
+        nps: { papel: 'gerente', unidade: 'tout' },
+      }).expect(200);
+      expect(ok.body.nps).toEqual({ papel: 'gerente', unidade: 'tout' });
+    });
+
     it('concede e revoga, com auditoria (ator = admin, IP real); o resultado volta', async () => {
       const a = await admin('delta-admin');
       const alvo = await pessoa('delta-alvo', { systems: ['analytics', 'rm'] });
