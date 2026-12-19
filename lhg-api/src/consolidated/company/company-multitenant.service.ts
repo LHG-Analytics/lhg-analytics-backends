@@ -208,42 +208,50 @@ export class CompanyMultitenantService {
     try {
       // Executa todas as queries em paralelo para a unidade (atual + anterior + mês atual + vendas diretas)
       // Limita a 5 queries simultâneas por unidade para evitar sobrecarga
+      // LIV: taxas USD→BRL por dia comercial (app.cambio_dia do CRM), aplicadas
+      // registro a registro dentro do SQL. Nas outras unidades, undefined.
+      const [fx, fxAnterior, fxMes] = await Promise.all([
+        this.currencyConversionService.taxasDoPeriodo(unit, startDate, endDate),
+        this.currencyConversionService.taxasDoPeriodo(unit, previousStart, previousEnd),
+        this.currencyConversionService.taxasDoPeriodo(unit, monthStart, monthEnd),
+      ]);
+
       const queryTasks = [
         () =>
           this.databaseService.query(
             unit,
-            getBigNumbersSQL(unit, startDate, endDate),
+            getBigNumbersSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getBigNumbersSQL(unit, previousStart, previousEnd),
+            getBigNumbersSQL(unit, previousStart, previousEnd, fxAnterior),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getBigNumbersSQL(unit, monthStart, monthEnd),
+            getBigNumbersSQL(unit, monthStart, monthEnd, fxMes),
           ),
         // Vendas diretas para cada período (igual ao individual)
         () =>
           this.databaseService.query(
             unit,
-            getSaleDirectSQL(unit, startDate, endDate),
+            getSaleDirectSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getSaleDirectSQL(unit, previousStart, previousEnd),
+            getSaleDirectSQL(unit, previousStart, previousEnd, fxAnterior),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getSaleDirectSQL(unit, monthStart, monthEnd),
+            getSaleDirectSQL(unit, monthStart, monthEnd, fxMes),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getRevenueByDateSQL(unit, startDate, endDate),
+            getRevenueByDateSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
@@ -253,12 +261,12 @@ export class CompanyMultitenantService {
         () =>
           this.databaseService.query(
             unit,
-            getRevparByDateSQL(unit, startDate, endDate),
+            getRevparByDateSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
             unit,
-            getTrevparByDateSQL(unit, startDate, endDate),
+            getTrevparByDateSQL(unit, startDate, endDate, fx),
           ),
         () =>
           this.databaseService.query(
@@ -297,59 +305,18 @@ export class CompanyMultitenantService {
 
       // Processa vendas diretas (igual ao individual: totalAllValue = locação + vendas diretas)
       const sd = saleDirectResult.rows[0] || {};
-      let totalSaleDirect = parseFloat(sd.total_sale_direct) || 0;
+      const totalSaleDirect = parseFloat(sd.total_sale_direct) || 0;
 
       const sdPrev = saleDirectPrevResult.rows[0] || {};
-      let totalSaleDirectPrev = parseFloat(sdPrev.total_sale_direct) || 0;
+      const totalSaleDirectPrev = parseFloat(sdPrev.total_sale_direct) || 0;
 
       const sdMonthly = saleDirectMonthlyResult.rows[0] || {};
-      let totalSaleDirectMonthly = parseFloat(sdMonthly.total_sale_direct) || 0;
-
-      // Converte valores de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const endDateObj = this.dateUtilsService.parseDate(endDate);
-        const previousEndObj = this.dateUtilsService.parseDate(previousEnd);
-        const monthEndObj = this.dateUtilsService.parseDate(monthEnd);
-
-        totalSaleDirect = await this.currencyConversionService.convertUsdToBrl(
-          totalSaleDirect,
-          unit,
-          endDateObj,
-        );
-        totalSaleDirectPrev =
-          await this.currencyConversionService.convertUsdToBrl(
-            totalSaleDirectPrev,
-            unit,
-            previousEndObj,
-          );
-        totalSaleDirectMonthly =
-          await this.currencyConversionService.convertUsdToBrl(
-            totalSaleDirectMonthly,
-            unit,
-            monthEndObj,
-          );
-      }
+      const totalSaleDirectMonthly = parseFloat(sdMonthly.total_sale_direct) || 0;
 
       // Processa BigNumbers atual (locação + vendas diretas)
       const bn = bigNumbersResult.rows[0] || {};
       let totalValue = (parseFloat(bn.total_all_value) || 0) + totalSaleDirect;
       let totalTips = parseFloat(bn.total_tips) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const endDateObj = this.dateUtilsService.parseDate(endDate);
-        totalValue =
-          (await this.currencyConversionService.convertUsdToBrl(
-            parseFloat(bn.total_all_value) || 0,
-            unit,
-            endDateObj,
-          )) + totalSaleDirect;
-        totalTips = await this.currencyConversionService.convertUsdToBrl(
-          totalTips,
-          unit,
-          endDateObj,
-        );
-      }
 
       const bigNumbers: UnitBigNumbers = {
         totalRentals: parseInt(bn.total_rentals) || 0,
@@ -364,22 +331,6 @@ export class CompanyMultitenantService {
         (parseFloat(bnPrev.total_all_value) || 0) + totalSaleDirectPrev;
       let totalTipsPrev = parseFloat(bnPrev.total_tips) || 0;
 
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const previousEndObj = this.dateUtilsService.parseDate(previousEnd);
-        totalValuePrev =
-          (await this.currencyConversionService.convertUsdToBrl(
-            parseFloat(bnPrev.total_all_value) || 0,
-            unit,
-            previousEndObj,
-          )) + totalSaleDirectPrev;
-        totalTipsPrev = await this.currencyConversionService.convertUsdToBrl(
-          totalTipsPrev,
-          unit,
-          previousEndObj,
-        );
-      }
-
       const bigNumbersPrevious: UnitBigNumbers = {
         totalRentals: parseInt(bnPrev.total_rentals) || 0,
         totalValue: totalValuePrev,
@@ -389,25 +340,9 @@ export class CompanyMultitenantService {
 
       // Processa BigNumbers do mês atual para forecast (locação + vendas diretas)
       const bnMonthly = bigNumbersMonthlyResult.rows[0] || {};
-      let totalValueMonthly =
+      const totalValueMonthly =
         (parseFloat(bnMonthly.total_all_value) || 0) + totalSaleDirectMonthly;
-      let totalTipsMonthly = parseFloat(bnMonthly.total_tips) || 0;
-
-      // Converte valores monetários de USD para BRL se for LIV
-      if (unit === 'liv') {
-        const monthEndObj = this.dateUtilsService.parseDate(monthEnd);
-        totalValueMonthly =
-          (await this.currencyConversionService.convertUsdToBrl(
-            parseFloat(bnMonthly.total_all_value) || 0,
-            unit,
-            monthEndObj,
-          )) + totalSaleDirectMonthly;
-        totalTipsMonthly = await this.currencyConversionService.convertUsdToBrl(
-          totalTipsMonthly,
-          unit,
-          monthEndObj,
-        );
-      }
+      const totalTipsMonthly = parseFloat(bnMonthly.total_tips) || 0;
 
       const bigNumbersMonthly: UnitBigNumbers = {
         totalRentals: parseInt(bnMonthly.total_rentals) || 0,
@@ -420,14 +355,6 @@ export class CompanyMultitenantService {
       const revenueByDate = new Map<string, number>();
       for (const row of revenueResult.rows) {
         let value = parseFloat(row.daily_revenue) || 0;
-        if (unit === 'liv') {
-          const rowDate = new Date(row.date);
-          value = await this.currencyConversionService.convertUsdToBrl(
-            value,
-            unit,
-            rowDate,
-          );
-        }
         revenueByDate.set(this.dateUtilsService.formatDateKey(row.date), value);
       }
 
@@ -442,28 +369,12 @@ export class CompanyMultitenantService {
       const revparByDate = new Map<string, number>();
       for (const row of revparResult.rows) {
         let value = parseFloat(row.daily_rental_revenue) || 0;
-        if (unit === 'liv') {
-          const rowDate = new Date(row.date);
-          value = await this.currencyConversionService.convertUsdToBrl(
-            value,
-            unit,
-            rowDate,
-          );
-        }
         revparByDate.set(this.dateUtilsService.formatDateKey(row.date), value);
       }
 
       const trevparByDate = new Map<string, number>();
       for (const row of trevparResult.rows) {
         let value = parseFloat(row.total_revenue) || 0;
-        if (unit === 'liv') {
-          const rowDate = new Date(row.date);
-          value = await this.currencyConversionService.convertUsdToBrl(
-            value,
-            unit,
-            rowDate,
-          );
-        }
         trevparByDate.set(this.dateUtilsService.formatDateKey(row.date), value);
       }
 
