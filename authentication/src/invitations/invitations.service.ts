@@ -15,6 +15,12 @@ import {
 import { safeLaunchUrl } from '../access/launcher.service';
 import { emailInUse, isEmailConflict, normalizeEmail } from '../common/email';
 import { ehPermissao, permissaoNaoPermitida } from '../access/permissoes';
+import {
+  NPS,
+  PerfilNps,
+  configDoConvite,
+  perfilNpsDoConvite,
+} from '../access/perfil-nps';
 import { hashPassword, looksLikeBcryptHash } from '../common/password';
 import { PrismaService } from '../prisma/prisma.service';
 import { Actor } from '../users/users.service';
@@ -100,7 +106,11 @@ export class InvitationsService {
   }
 
   /** POST /api/invitations (ADMIN da LHG). O token aparece SÓ nesta resposta. */
-  async create(dto: CreateInvitationDto, actor: Actor = {}) {
+  async create(
+    dto: CreateInvitationDto,
+    actor: Actor = {},
+    extras: { nps?: PerfilNps } = {},
+  ) {
     const email = normalizeEmail(dto.email);
     // Permissão (ex.: 'hub-admin') nunca entra por convite: só pela ficha.
     const permissoes = (dto.systems ?? []).filter(ehPermissao);
@@ -110,6 +120,12 @@ export class InvitationsService {
     const systems = await this.access.resolveSystems(dto.systems);
     if (systems.includes(ANALYTICS) && (!dto.role || !dto.unit)) {
       throw profileRequired();
+    }
+    if (extras.nps && !systems.includes(NPS)) {
+      throw erro400(
+        'NPS_NOT_GRANTED',
+        'O perfil do NPS só vale com o acesso ao NPS no convite',
+      );
     }
     const dias = DIAS[dto.validity];
     const neverReason = dto.neverReason?.trim() || null;
@@ -171,6 +187,7 @@ export class InvitationsService {
             systems,
             role: dto.role ?? null,
             unit: dto.unit ?? null,
+            ...(extras.nps && { systemConfig: { [NPS]: extras.nps } }),
             invitedById: actor.id ?? null,
             expiresAt,
             neverReason,
@@ -184,6 +201,7 @@ export class InvitationsService {
             metadata: {
               invitationId: criado.id,
               systems,
+              ...(extras.nps && { nps: extras.nps }),
               expiresAt: expiresAt ? expiresAt.toISOString() : null,
               ...(neverReason && { neverReason }),
             },
@@ -222,6 +240,7 @@ export class InvitationsService {
       systems: inv.systems,
       role: inv.role,
       unit: inv.unit,
+      nps: perfilNpsDoConvite(inv.systemConfig),
       createdAt: inv.createdAt,
       expiresAt: inv.expiresAt,
       neverReason: inv.neverReason,
@@ -408,8 +427,14 @@ export class InvitationsService {
           },
         });
         for (const systemKey of inv.systems) {
+          const config = configDoConvite(inv.systemConfig, systemKey);
           await tx.systemAccess.create({
-            data: { userId: user.id, systemKey, grantedById: inv.invitedById },
+            data: {
+              userId: user.id,
+              systemKey,
+              grantedById: inv.invitedById,
+              ...(config && { config }),
+            },
           });
           await this.access.audit(
             {
@@ -417,7 +442,10 @@ export class InvitationsService {
               actorUserId: inv.invitedById,
               targetUserId: user.id,
               systemKey,
-              metadata: { invitationId: inv.id },
+              metadata: {
+                invitationId: inv.id,
+                ...(config && { depois: config }),
+              },
               ctx: actor.ctx,
             },
             tx,

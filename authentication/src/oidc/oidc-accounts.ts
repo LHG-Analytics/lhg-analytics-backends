@@ -1,5 +1,6 @@
 import { PrismaClient, UserStatus } from '@prisma/client';
 import { AccessService, requestContext } from '../access/access.service';
+import { CLIENTE_NPS, claimNps } from '../access/perfil-nps';
 
 /** Escopos que o login central concede (sem tela de consentimento, D6). */
 export const ESCOPOS = 'openid email profile';
@@ -19,6 +20,8 @@ type LinhaConta = {
   status: UserStatus;
   systemKey: string | null;
   flag: boolean;
+  /** SystemAccess.config do acesso ATIVO ao sistema do cliente (ou null). */
+  config: unknown;
 };
 type Recusa = { motivo: OidcDenial; userId?: number; systemKey?: string };
 
@@ -29,6 +32,19 @@ type Recusa = { motivo: OidcDenial; userId?: number; systemKey?: string };
  */
 export const origemDaRequisicao = (ctx: any) =>
   ctx?.req ? requestContext(ctx.req) : undefined;
+
+/**
+ * Claim "nps" do token do cliente 'nps' (outros clientes nunca a recebem).
+ * Sem token (autorização) não há cliente: nada.
+ */
+function npsDoToken(
+  clientId: string | undefined,
+  u: LinhaConta,
+): { nps?: ReturnType<typeof claimNps> } {
+  if (clientId !== CLIENTE_NPS || !u.flag) return {};
+  const nps = claimNps(u.config);
+  return nps ? { nps } : {};
+}
 
 /**
  * Contas do login central: o `sub` é o publicId (UUID estável, nunca o id
@@ -62,7 +78,11 @@ export class OidcAccounts {
                JOIN "System" s ON s.key = a."systemKey"
                WHERE a."userId" = u.id AND a."systemKey" = c."systemKey"
                  AND a."revokedAt" IS NULL AND s.active
-             )) AS flag
+             )) AS flag,
+             (SELECT a.config FROM "SystemAccess" a
+               WHERE a."userId" = u.id AND a."systemKey" = c."systemKey"
+                 AND a."revokedAt" IS NULL
+               ORDER BY a.id DESC LIMIT 1) AS config
       FROM "User" u
       LEFT JOIN "OidcClient" c ON c."clientId" = ${clientId}
       WHERE u."publicId" = ${publicId}::uuid`;
@@ -130,6 +150,9 @@ export class OidcAccounts {
       email: u.email,
       email_verified: !!u.emailVerifiedAt,
       ...(u.name && { name: u.name }),
+      // Perfil do NPS (v1): SÓ para o cliente 'nps' e só com a flag ativa.
+      // Sem perfil no HUB a claim fica AUSENTE (nunca nps: null).
+      ...npsDoToken(token?.clientId, u),
     };
     return { accountId: u.publicId, claims: async () => claims };
   };
