@@ -222,7 +222,9 @@ function configuracao(p: {
     renderError,
     scopes: ['openid', 'email', 'profile'],
     claims: {
-      openid: ['sub'],
+      // 'nps' (perfil do NPS, v1) só sai para o cliente 'nps': quem decide é
+      // OidcAccounts.findAccount (os outros clientes nunca a recebem).
+      openid: ['sub', 'nps'],
       email: ['email', 'email_verified'],
       profile: ['name'],
     },

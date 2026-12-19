@@ -6,7 +6,10 @@ export type EventoDeLogout =
   | 'logout'
   | 'inactivation'
   | 'password_change'
-  | 'flag_revoked';
+  | 'flag_revoked'
+  // Perfil do acesso mudou (ex.: papel/unidade do NPS): como flag_revoked,
+  // só os clientes do sistema; o próximo login traz a claim nova.
+  | 'access_changed';
 
 interface Autorizacao {
   sid?: string;
@@ -199,7 +202,7 @@ export class OidcLogoutService {
       }));
 
     let noEscopo: (clientId: string) => boolean = () => true;
-    if (evento === 'flag_revoked') {
+    if (evento === 'flag_revoked' || evento === 'access_changed') {
       const doSistema = await this.db.oidcClient.findMany({
         where: { systemKey: opts.systemKey ?? '__nenhum__' },
         select: { clientId: true },
@@ -227,7 +230,9 @@ export class OidcLogoutService {
       (g) => noEscopo(g.clientId) && !grantsMantidos.has(g.id),
     );
     const sessoesEncerrar =
-      evento === 'flag_revoked' ? [] : sessoes.filter((s) => s !== mantida);
+      evento === 'flag_revoked' || evento === 'access_changed'
+        ? []
+        : sessoes.filter((s) => s !== mantida);
 
     const avisos: Aviso[] = [];
     for (const s of sessoesEncerrar) {

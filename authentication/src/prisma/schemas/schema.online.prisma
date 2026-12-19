@@ -117,6 +117,8 @@ model Invitation {
     acceptedMethod String?
     revokedAt      DateTime?
     revokedById    Int?
+    // Perfil por sistema dado no convite e aplicado no aceite (ex.: {"nps": {papel, unidade}}).
+    systemConfig   Json?
 
     invitedBy    User? @relation("InvitationInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
     revokedBy    User? @relation("InvitationRevokedBy", fields: [revokedById], references: [id], onDelete: SetNull)
@@ -221,6 +223,8 @@ model SystemAccess {
     grantedAt   DateTime  @default(now())
     revokedById Int?
     revokedAt   DateTime?
+    // Perfil do acesso naquele sistema (nps: {papel, unidade}); nulo = sem perfil no HUB.
+    config      Json?
 
     user      User   @relation("SystemAccessUser", fields: [userId], references: [id], onDelete: Cascade)
     system    System @relation(fields: [systemKey], references: [key], onDelete: Restrict)
