@@ -6,6 +6,7 @@ import {
   RequestContext,
 } from '../access/access.service';
 import { normalizeEmail } from '../common/email';
+import { configDoConvite } from '../access/perfil-nps';
 import { situacao } from '../invitations/invitations.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { GoogleSettings, checkGoogleDomain } from './google.config';
@@ -245,8 +246,14 @@ export class GoogleLoginService {
         },
       });
       for (const systemKey of inv.systems) {
+        const config = configDoConvite(inv.systemConfig, systemKey);
         await tx.systemAccess.create({
-          data: { userId: user.id, systemKey, grantedById: inv.invitedById },
+          data: {
+            userId: user.id,
+            systemKey,
+            grantedById: inv.invitedById,
+            ...(config && { config }),
+          },
         });
         await this.access.audit(
           {
@@ -254,7 +261,10 @@ export class GoogleLoginService {
             actorUserId: inv.invitedById,
             targetUserId: user.id,
             systemKey,
-            metadata: { invitationId: inv.id },
+            metadata: {
+              invitationId: inv.id,
+              ...(config && { depois: config }),
+            },
             ctx,
           },
           tx,

@@ -27,6 +27,16 @@ import {
 } from '../users/users.service';
 import { HUB_ADMIN, RegraDoAdmin, ehPermissao } from '../access/permissoes';
 import { CLIENTE_HUB } from './oidc-hub';
+import {
+  NPS,
+  NPS_PAPEIS,
+  NPS_UNIDADES,
+  PerfilNps,
+  lerPerfilNps,
+  perfilNpsDoConvite,
+  perfilNpsObrigatorio,
+  perfilNpsSalvo,
+} from '../access/perfil-nps';
 
 /** Login recente exigido para inativar e para mudar acesso (2g, item b). */
 export const LOGIN_RECENTE_S = 12 * 60 * 60;
@@ -100,7 +110,19 @@ const METADATA_VISIVEL = new Set([
   'expiresAt',
   'neverReason',
   'systemKey',
+  'antes',
+  'depois',
+  'nps',
 ]);
+/** Objeto pequeno só de valores simples (ex.: antes/depois do perfil). */
+const objetoSimples = (v: unknown): v is Record<string, unknown> =>
+  !!v &&
+  typeof v === 'object' &&
+  !Array.isArray(v) &&
+  Object.keys(v).length <= 4 &&
+  Object.values(v).every(
+    (x) => x === null || ['string', 'number', 'boolean'].includes(typeof x),
+  );
 function metadataVisivel(m: unknown): Record<string, unknown> {
   if (!m || typeof m !== 'object' || Array.isArray(m)) return {};
   const out: Record<string, unknown> = {};
@@ -113,6 +135,8 @@ function metadataVisivel(m: unknown): Record<string, unknown> {
       v.every((x) => typeof x === 'string' || typeof x === 'number')
     ) {
       out[k] = v;
+    } else if (objetoSimples(v)) {
+      out[k] = { ...v };
     }
   }
   return out;
@@ -181,6 +205,8 @@ type Convite = {
   acceptedAt: Date | null;
   acceptedMethod: string | null;
   revokedAt: Date | null;
+  systemConfig?: unknown;
+  nps?: PerfilNps | null;
 };
 const SITUACAO_PT: Record<string, string> = {
   pending: 'pendente',
@@ -196,6 +222,7 @@ function convitePublico(c: Convite) {
     sistemas: c.systems,
     perfil: c.role,
     unidade: c.unit,
+    nps: c.nps ?? perfilNpsDoConvite(c.systemConfig),
     situacao: SITUACAO_PT[situacao(c as any)],
     criadoEm: c.createdAt.toISOString(),
     expiraEm: c.expiresAt?.toISOString() ?? null,
@@ -406,6 +433,20 @@ export function rotasDeAdmin(d: AdminDeps): Router {
     }
   };
 
+  /** Papel 'admin' do NPS: só quem é admin do HUB dá (ficha e convite). */
+  const exigirHubAdminParaAdminNps = (
+    nps: PerfilNps | undefined,
+    c: Chamador,
+  ) => {
+    if (nps?.papel === 'admin' && !c.hubAdmin) {
+      throw new ErroAdmin(
+        403,
+        'HUB_ADMIN_REQUIRED',
+        'Só quem é admin do HUB pode dar o perfil de administrador do NPS',
+      );
+    }
+  };
+
   /** Login (senha ou Google) de no máximo 12 h na sessão SSO do token. */
   async function exigirLoginRecente(c: Chamador) {
     const s = c.sessionUid
@@ -496,6 +537,8 @@ export function rotasDeAdmin(d: AdminDeps): Router {
           nome: c.nome,
           admin: c.admin,
           hubAdmin: c.hubAdmin,
+          // Opções do perfil do NPS (a lista fixa mora aqui; o portal só mostra).
+          opcoesNps: { papeis: NPS_PAPEIS, unidades: NPS_UNIDADES },
         });
       },
       { soAdmin: false },
@@ -555,6 +598,7 @@ export function rotasDeAdmin(d: AdminDeps): Router {
           orderBy: { systemKey: 'asc' },
           select: {
             systemKey: true,
+            config: true,
             grantedAt: true,
             grantedBy: { select: { publicId: true, name: true } },
           },
@@ -578,6 +622,7 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         ...pessoaPublica(u),
         acessos: acessos.map((a) => ({
           sistema: a.systemKey,
+          ...(a.systemKey === NPS && { perfilNps: perfilNpsSalvo(a.config) }),
           concedidoEm: a.grantedAt.toISOString(),
           concedidoPor: a.grantedBy
             ? { id: a.grantedBy.publicId, nome: a.grantedBy.name }
@@ -677,10 +722,15 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         'revogar',
         'perfil',
         'unidade',
+        'nps',
       ]);
       const conceder = listaDeChaves(b.conceder, 'conceder');
       const revogar = listaDeChaves(b.revogar, 'revogar');
       const perfil = lerPerfilDoAnalytics(b.perfil, b.unidade);
+      const nps = b.nps === undefined ? undefined : lerPerfilNps(b.nps);
+      // Ligar o NPS pelo painel exige o perfil (papel e unidade) junto.
+      if (conceder.includes(NPS) && !nps) throw perfilNpsObrigatorio();
+      exigirHubAdminParaAdminNps(nps, c);
       if (perfil?.role === 'ADMIN' && perfil.unit === 'LHG' && !c.hubAdmin) {
         throw new ErroAdmin(
           403,
@@ -688,7 +738,7 @@ export function rotasDeAdmin(d: AdminDeps): Router {
           'Só quem é admin do HUB pode dar o perfil de administrador da LHG',
         );
       }
-      if (!conceder.length && !revogar.length && !perfil) {
+      if (!conceder.length && !revogar.length && !perfil && !nps) {
         throw new ErroAdmin(
           400,
           'INVALID_BODY',
@@ -725,10 +775,11 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         { conceder, revogar },
         ator(c, req),
         mexeEmPermissao ? travaHubAdmins(c.id, null) : undefined,
-        { permissoes: true, ...(perfil && { perfil }) },
+        { permissoes: true, ...(perfil && { perfil }), ...(nps && { nps }) },
       );
       res.json({
         ...(perfil && { perfil: perfil.role, unidade: perfil.unit }),
+        ...(r2.nps && { nps: r2.nps }),
         sistemas: r2.systems,
         concedidos: r2.granted,
         revogados: r2.revoked,
@@ -880,8 +931,14 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         'validade',
         'motivo',
         'enviarEmail',
+        'nps',
       ]);
       conferirEnviarEmail(b.enviarEmail);
+      const nps = b.nps === undefined ? undefined : lerPerfilNps(b.nps);
+      if (Array.isArray(b.sistemas) && b.sistemas.includes(NPS) && !nps) {
+        throw perfilNpsObrigatorio();
+      }
+      exigirHubAdminParaAdminNps(nps, c);
       const validity = VALIDADE[String(b.validade)];
       if (!validity) {
         throw new ErroAdmin(
@@ -902,7 +959,9 @@ export function rotasDeAdmin(d: AdminDeps): Router {
         },
         { type: 'body', metatype: CreateInvitationDto },
       )) as CreateInvitationDto;
-      const criado = await d.invitations.create(dto, ator(c, req));
+      const criado = await d.invitations.create(dto, ator(c, req), {
+        ...(nps && { nps }),
+      });
       const convite = criado as unknown as Convite;
       const email = await enviarConvite(convite, criado.link, c, req);
       res.status(201).json({

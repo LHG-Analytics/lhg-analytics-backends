@@ -27,6 +27,12 @@ import {
   ehPermissao,
   permissaoNaoPermitida,
 } from '../access/permissoes';
+import {
+  NPS,
+  PerfilNps,
+  mesmoPerfilNps,
+  perfilNpsSalvo,
+} from '../access/perfil-nps';
 
 /** Quem faz a ação (admin logado) e de onde, para auditoria e autoria. */
 export interface Actor {
@@ -487,12 +493,17 @@ export class UsersService {
     mudanca: { conceder: string[]; revogar: string[] },
     actor: Actor = {},
     antes?: ChecagemNaTransacao,
-    opcoes: { permissoes?: boolean; perfil?: PerfilDoAnalytics } = {},
+    opcoes: {
+      permissoes?: boolean;
+      perfil?: PerfilDoAnalytics;
+      /** Perfil do NPS (painel do HUB); exige o NPS ativo depois da mudança. */
+      nps?: PerfilNps;
+    } = {},
   ) {
     const novos = await this.access.resolveSystems(
       mudanca.conceder,
       undefined,
-      opcoes,
+      { permissoes: opcoes.permissoes },
     );
     const revogarPermissao = mudanca.revogar.filter(ehPermissao);
     if (!opcoes.permissoes && revogarPermissao.length) {
@@ -507,7 +518,58 @@ export class UsersService {
       actor,
       antes,
       opcoes.perfil,
+      opcoes.nps,
     );
+  }
+
+  /**
+   * Grava o perfil do NPS no acesso 'nps' ATIVO (na transação da mudança de
+   * sistemas). Igual ao atual → nada. Auditado (access.config_changed, antes
+   * e depois). Devolve se mudou um perfil que JÁ existia (aí o NPS recebe o
+   * back-channel: a sessão antiga tinha o perfil velho).
+   */
+  private async trocarPerfilNps(
+    tx: Prisma.TransactionClient,
+    id: number,
+    perfil: PerfilNps,
+    actor: Actor,
+  ): Promise<{ mudou: boolean; tinhaPerfil: boolean }> {
+    const acesso = await tx.systemAccess.findFirst({
+      where: { userId: id, systemKey: NPS, revokedAt: null },
+      select: { id: true, config: true },
+    });
+    if (!acesso) return { mudou: false, tinhaPerfil: false };
+    const atual = perfilNpsSalvo(acesso.config);
+    if (mesmoPerfilNps(atual, perfil)) {
+      return { mudou: false, tinhaPerfil: !!atual };
+    }
+    if (actor.id === id) {
+      throw recusaDeAdmin(
+        409,
+        'SELF_ROLE_CHANGE',
+        'Você não pode mudar o seu próprio perfil ou unidade',
+      );
+    }
+    const depois = { papel: perfil.papel, unidade: perfil.unidade };
+    await tx.systemAccess.update({
+      where: { id: acesso.id },
+      data: { config: depois },
+    });
+    await this.access.audit(
+      {
+        action: 'access.config_changed',
+        actorUserId: actor.id,
+        targetUserId: id,
+        systemKey: NPS,
+        metadata: {
+          antes: atual ? { papel: atual.papel, unidade: atual.unidade } : null,
+          depois,
+        },
+        ctx: actor.ctx,
+      },
+      tx,
+    );
+    return { mudou: true, tinhaPerfil: !!atual };
   }
 
   /**
@@ -566,6 +628,7 @@ export class UsersService {
     actor: Actor,
     antes?: ChecagemNaTransacao,
     perfil?: PerfilDoAnalytics,
+    npsPerfil?: PerfilNps,
   ) {
     const user = await this.findById(id);
 
@@ -641,11 +704,25 @@ export class UsersService {
             data: { revoked: true },
           });
         }
+        // Perfil do NPS: só com o NPS ativo DEPOIS da mudança.
+        if (npsPerfil && !desejados.includes(NPS)) {
+          throw recusaDeAdmin(
+            409,
+            'NPS_NOT_GRANTED',
+            'O perfil do NPS só vale com o acesso ao NPS ligado',
+          );
+        }
+        const nps = npsPerfil
+          ? await this.trocarPerfilNps(tx, id, npsPerfil, actor)
+          : { mudou: false, tinhaPerfil: false };
 
         return {
           systems: [...desejados].sort(),
           granted: conceder.sort(),
           revoked: revogar.map((a) => a.systemKey).sort(),
+          // Mudou o perfil de quem JÁ tinha o NPS (sessão aberta com o velho).
+          npsAlterado: nps.mudou && atuais.has(NPS),
+          nps: npsPerfil && desejados.includes(NPS) ? npsPerfil : undefined,
         };
       },
     );
@@ -656,6 +733,14 @@ export class UsersService {
         systemKey,
       });
     }
-    return resultado;
+    // Perfil do NPS trocado: o NPS derruba as sessões da pessoa (back-channel)
+    // e o próximo login traz a claim nova.
+    if (resultado.npsAlterado) {
+      await this.oidcLogout.encerrarSemFalhar(user.publicId, 'access_changed', {
+        systemKey: NPS,
+      });
+    }
+    const { npsAlterado: _n, ...publico } = resultado;
+    return publico;
   }
 }
