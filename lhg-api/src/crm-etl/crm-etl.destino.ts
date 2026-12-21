@@ -7,6 +7,8 @@
  * dados gravados.
  */
 import { Pool } from 'pg';
+import { lerExcluidosPg } from './crm-etl.lgpd';
+import type { ExcluidosLgpd } from './crm-etl.lgpd';
 import { LoteRaw, RawColaborador } from './crm-etl.transformar';
 import { ORDEM_GRAVACAO, TABELAS_RAW, TabelaRaw } from './crm-etl.raw';
 
@@ -20,7 +22,7 @@ export interface ExecucaoEtl {
   iniciadoEm: Date;
 }
 
-export type Contagens = Record<(typeof ORDEM_GRAVACAO)[number], number>;
+export type Contagens = Record<(typeof ORDEM_GRAVACAO)[number], number> & { excluidos_lgpd: number };
 
 /** Aniversário de um cliente (só id interno + dia + mês). */
 export interface LinhaNascimento {
@@ -55,10 +57,17 @@ export interface DestinoCrm {
    * Só atualiza quem já está em raw.clientes (e mudou); limpa quem perdeu a
    * data. Sem linha em etl_runs. Mesma trava da unidade.
    */
-  sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }>;
+  sincronizarNascimentos(
+    unidade: string,
+    linhas: LinhaNascimento[],
+    /** LGPD: ids de cliente que não são atualizados nem limpos. */
+    excluidos?: ReadonlySet<string>,
+  ): Promise<{ atualizados: number; limpos: number }>;
   /** F4: foto completa dos colaboradores da unidade (upsert); quem sumiu vira ativo = false. */
   gravarColaboradores(unidade: string, linhas: RawColaborador[]): Promise<{ gravados: number; desativados: number }>;
   registrarErro(exec: ExecucaoEtl, erro: string): Promise<void>;
+  /** LGPD: os excluídos da unidade (raw.lgpd_exclusoes + clientes.excluido_lgpd_em). Erro = fail-closed. */
+  excluidosLgpd(unidade: string): Promise<ExcluidosLgpd>;
   fechar(): Promise<void>;
 }
 
@@ -70,6 +79,7 @@ export const contar = (lote: LoteRaw): Contagens => ({
   pacotes: lote.pacotes.length,
   reservas: lote.reservas.length,
   reservasPacotes: lote.reservasPacotes.length,
+  excluidos_lgpd: lote.idsExcluidos.length,
 });
 
 const LOTE_SQL = 1000;
@@ -218,25 +228,34 @@ export class DestinoPg implements DestinoCrm {
     }
   }
 
-  async sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }> {
+  async excluidosLgpd(unidade: string): Promise<ExcluidosLgpd> {
+    return lerExcluidosPg(this.pool, this.schema, unidade);
+  }
+
+  async sincronizarNascimentos(
+    unidade: string,
+    linhas: LinhaNascimento[],
+    excluidos: ReadonlySet<string> = new Set(),
+  ): Promise<{ atualizados: number; limpos: number }> {
     const tab = this.t('clientes');
+    const ids = [...excluidos];
     return this.comTrava(unidade, async (cli) => {
       let atualizados = 0;
       for (let i = 0; i < linhas.length; i += LOTE_SQL * 5) {
         const r = await cli.query(
           `UPDATE ${tab} c SET mes_nascimento = v.mes_nascimento, dia_nascimento = v.dia_nascimento, atualizado_em = now()
            FROM jsonb_to_recordset($2::jsonb) AS v(id_cliente bigint, mes_nascimento smallint, dia_nascimento smallint)
-           WHERE c.unidade = $1 AND c.id_cliente = v.id_cliente
+           WHERE c.unidade = $1 AND c.id_cliente = v.id_cliente AND NOT (c.id_cliente = ANY($3::bigint[]))
              AND (c.mes_nascimento, c.dia_nascimento) IS DISTINCT FROM (v.mes_nascimento, v.dia_nascimento)`,
-          [unidade, JSON.stringify(linhas.slice(i, i + LOTE_SQL * 5))],
+          [unidade, JSON.stringify(linhas.slice(i, i + LOTE_SQL * 5)), ids],
         );
         atualizados += r.rowCount ?? 0;
       }
       const limpos = await cli.query(
         `UPDATE ${tab} SET mes_nascimento = NULL, dia_nascimento = NULL, atualizado_em = now()
          WHERE unidade = $1 AND (mes_nascimento IS NOT NULL OR dia_nascimento IS NOT NULL)
-           AND NOT (id_cliente = ANY($2::bigint[]))`,
-        [unidade, linhas.map((l) => l.id_cliente)],
+           AND NOT (id_cliente = ANY($2::bigint[])) AND NOT (id_cliente = ANY($3::bigint[]))`,
+        [unidade, linhas.map((l) => l.id_cliente), ids],
       );
       return { atualizados, limpos: limpos.rowCount ?? 0 };
     });
@@ -426,13 +445,38 @@ export class DestinoMemoria implements DestinoCrm {
     };
   }
 
-  async sincronizarNascimentos(unidade: string, linhas: LinhaNascimento[]): Promise<{ atualizados: number; limpos: number }> {
+  /** LGPD (testes): linhas de raw.lgpd_exclusoes. */
+  readonly exclusoesLgpd: { unidade: string | null; id_cliente: string | null; doc_hash: string | null }[] = [];
+  /** Simula a coluna clientes.excluido_lgpd_em ausente (42703 = fonte ignorada). */
+  semColunaExcluido = false;
+  /** Simula falha ao ler as exclusões (tabela inexistente, permissão...). */
+  falharExclusoes = false;
+
+  async excluidosLgpd(unidade: string): Promise<ExcluidosLgpd> {
+    if (this.falharExclusoes) throw Object.assign(new Error('lgpd_exclusoes indisponível'), { code: '42P01' });
+    const ex: ExcluidosLgpd = { clientes: new Set(), docHashes: new Set() };
+    for (const x of this.exclusoesLgpd) {
+      if (x.unidade !== unidade && !(x.unidade === null && x.doc_hash)) continue;
+      if (x.doc_hash) ex.docHashes.add(x.doc_hash);
+      else if (x.id_cliente) ex.clientes.add(x.id_cliente);
+    }
+    if (!this.semColunaExcluido)
+      for (const c of this.tabelas.get('clientes')?.values() ?? [])
+        if (c.unidade === unidade && c.excluido_lgpd_em != null) ex.clientes.add(String(c.id_cliente));
+    return ex;
+  }
+
+  async sincronizarNascimentos(
+    unidade: string,
+    linhas: LinhaNascimento[],
+    excluidos: ReadonlySet<string> = new Set(),
+  ): Promise<{ atualizados: number; limpos: number }> {
     const tab = this.tabelas.get('clientes') ?? new Map<string, Record<string, unknown>>();
     const por = new Map(linhas.map((l) => [l.id_cliente, l]));
     let atualizados = 0;
     let limpos = 0;
     for (const c of tab.values()) {
-      if (c.unidade !== unidade) continue;
+      if (c.unidade !== unidade || excluidos.has(String(c.id_cliente))) continue;
       const v = por.get(String(c.id_cliente));
       if (v) {
         if (c.mes_nascimento !== v.mes_nascimento || c.dia_nascimento !== v.dia_nascimento) {

@@ -59,6 +59,7 @@ import {
 import { DestinoPii, DestinoPiiPg, ExecucaoPii } from './crm-etl.pii-destino';
 import { SQL_PII_DADOS, SQL_PII_VERSOES } from './crm-etl.sql';
 import { FilaClientesNovos, filaClientesNovos } from './crm-etl.sob-demanda';
+import { ExcluidosLgpd } from './crm-etl.lgpd';
 
 /** Token opcional (testes): destino falso da PII. */
 export const CRM_PII_DESTINO = 'CRM_PII_DESTINO';
@@ -292,9 +293,11 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     desde: string,
     ate: string,
     comPacotes: boolean,
-  ): Promise<{ reservas: number; pacotes: number | null; clientes: number[] }> {
+  ): Promise<{ reservas: number; pacotes: number | null; clientes: number[]; excluidos: number }> {
     const tenant = getTenant(slug);
     if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
+    // LGPD: sem ler as exclusões, esta unidade não grava nesta execução.
+    const excluidos = await this.excluidosDe(slug);
     const reservas = await this.pools.queryWithParams<LinhaReserva>(slug, SQL_RESERVAS, [[], desde, ate]);
     const pacotesReserva =
       comPacotes && reservas.length && (await this.capacidadesDe(slug)).pode_pacotes
@@ -311,7 +314,9 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       reservas,
       tabelas: new Map(),
       pacotesReserva,
+      excluidos,
     });
+    const idsExcluidos = new Set(lote.idsExcluidos);
     const n = await this.destino!.gravarReservas(
       slug,
       lote.reservas,
@@ -320,7 +325,9 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     return {
       reservas: n,
       pacotes: pacotesReserva ? lote.reservasPacotes.length : null,
-      clientes: reservas.map((r) => Number(r.id_cliente)),
+      // Excluído (LGPD) não vai para a fila da carga sob demanda.
+      clientes: reservas.filter((r) => !idsExcluidos.has(String(r.id_cliente))).map((r) => Number(r.id_cliente)),
+      excluidos: idsExcluidos.size,
     };
   }
 
@@ -377,7 +384,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       // Cliente novo de reserva futura: vai para a carga sob demanda (descarta quem já está no CRM).
       this.fila.enfileirar(slug, r.clientes);
       this.logger.log(
-        `crm_etl.reservas_intradia unidade=${slug} reservas=${r.reservas} pacotes=${r.pacotes ?? 'sem_leitura'} ms=${Date.now() - t0}`,
+        `crm_etl.reservas_intradia unidade=${slug} reservas=${r.reservas} pacotes=${r.pacotes ?? 'sem_leitura'} excluidos_lgpd=${r.excluidos} ms=${Date.now() - t0}`,
       );
       return true;
     } catch (e) {
@@ -404,6 +411,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     const partes: string[] = [];
     try {
       if (pronto.nascimento) {
+        // LGPD: excluído não tem o aniversário atualizado nem limpo (lê antes de tocar o Automo).
+        const excluidos = await this.excluidosDe(slug);
         const lidas = await this.pools.queryWithParams<{
           id_cliente: string;
           mes_nascimento: number | null;
@@ -411,11 +420,12 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         }>(slug, SQL_NASCIMENTOS, []);
         const linhas: LinhaNascimento[] = [];
         for (const l of lidas) {
+          if (excluidos.clientes.has(String(l.id_cliente))) continue;
           const dm = diaMes(l.mes_nascimento, l.dia_nascimento);
           if (dm.mes_nascimento != null && dm.dia_nascimento != null)
             linhas.push({ id_cliente: l.id_cliente, mes_nascimento: dm.mes_nascimento, dia_nascimento: dm.dia_nascimento });
         }
-        const r = await this.destino!.sincronizarNascimentos(slug, linhas);
+        const r = await this.destino!.sincronizarNascimentos(slug, linhas, excluidos.clientes);
         partes.push(`nascimentos=${linhas.length} atualizados=${r.atualizados} limpos=${r.limpos}`);
       }
       if (pronto.colaboradores) {
@@ -449,6 +459,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     const tenant = getTenant(slug);
     if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
     const exec: ExecucaoEtl = { id: crypto.randomUUID(), unidade: slug, modo, desde, ate, iniciadoEm: new Date() };
+    // LGPD: sem ler as exclusões, esta unidade não grava nesta execução (as outras seguem).
+    const excluidos = await this.excluidosDe(slug);
     const t0 = Date.now();
     try {
       const cap = await this.capacidadesDe(slug);
@@ -485,6 +497,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         tabelas: new Map(tabelas.filter((x) => x.tabela).map((x) => [x.loc, x.tabela!])),
         generos: pessoas.length ? await this.dicionarioDe(slug) : undefined,
         pacotesReserva,
+        excluidos,
       });
       const contagens = await this.destino!.gravar(exec, lote);
       this.logger.log(
@@ -603,6 +616,23 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       const codigo = `${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`;
       this.logger.error(`crm_pii.erro unidade=${slug} modo=${exec.modo} erro=${codigo}`);
       await destino.registrarErro(exec, codigo).catch(() => undefined);
+      throw e;
+    }
+  }
+
+  /**
+   * Excluídos (LGPD) da unidade. Falha ao ler = FAIL-CLOSED só da unidade: avisa
+   * (sem dado pessoal) e propaga, e quem chamou não grava o lote; as outras
+   * unidades seguem.
+   */
+  private async excluidosDe(slug: string): Promise<ExcluidosLgpd> {
+    try {
+      return await this.destino!.excluidosLgpd(slug);
+    } catch (e) {
+      const err = e as { code?: string; name?: string };
+      this.logger.warn(
+        `crm_etl.lgpd_indisponivel unidade=${slug} erro=${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`,
+      );
       throw e;
     }
   }

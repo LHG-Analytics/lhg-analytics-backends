@@ -8,8 +8,8 @@
  * unidade, descarta os que já estão em raw.clientes e carrega SÓ os novos:
  * raw.clientes (a mesma linha do ETL da noite) + raw.clientes_pii (a mesma
  * identidade cifrada da PII da noite), NA MESMA TRANSAÇÃO — o CRM nunca vê
- * cadastro sem identidade. Exclusões LGPD respeitadas (o excluído entra em
- * raw.clientes, como na noite, mas nunca em raw.clientes_pii).
+ * cadastro sem identidade. Exclusões LGPD respeitadas (o excluído não entra
+ * em raw.clientes nem em raw.clientes_pii).
  *
  * Mesmas funções, chaves (CRM_DOC_HMAC_KEYS, CRM_PII_KEYS) e SQL do ETL/PII.
  * Registro em raw.sob_demanda_runs só com contagens e a classe do erro.
@@ -29,6 +29,7 @@ import { Pool } from 'pg';
 import { TenantPoolService } from '../database/tenant-pool.service';
 import { CrmEtlConfig, dentroDaJanela, lerConfigCrmEtl } from './crm-etl.config';
 import { opcoesConexao, semAusentes, sqlUpsertRaw } from './crm-etl.destino';
+import { lerExcluidosPg } from './crm-etl.lgpd';
 import { excluido, ExclusoesPii, linhaPii, RawClientePii } from './crm-etl.pii';
 import { sqlsPii } from './crm-etl.pii-destino';
 import { TABELAS_RAW } from './crm-etl.raw';
@@ -172,17 +173,18 @@ export function montarLoteSobDemanda(
   const clientes: RawCliente[] = [];
   const pii: RawClientePii[] = [];
   for (const l of linhas) {
+    const p = { ...l, versao: l.versao == null ? null : Number(l.versao) };
+    // LGPD: o excluído não entra em raw.clientes nem em raw.clientes_pii.
+    if (excluido(p, un.pais, exclusoes, chaves.hmac.segredo)) {
+      contagens.excluidos_lgpd++;
+      continue;
+    }
     // Sem o dicionário de nomes (consulta agregada só de madrugada): gênero
     // pelo sexo do Automo; o ETL da noite completa (genero é COALESCE).
     clientes.push(clienteRaw(un, chaves.hmac, l));
     contagens.clientes++;
     if (!l.id_pessoa) {
       contagens.sem_pessoa++;
-      continue;
-    }
-    const p = { ...l, versao: l.versao == null ? null : Number(l.versao) };
-    if (excluido(p, un.pais, exclusoes, chaves.hmac.segredo)) {
-      contagens.excluidos_lgpd++;
       continue;
     }
     pii.push(linhaPii(slug, un.pais, p, { aes: chaves.aes, hmac: chaves.hmac }));
@@ -248,17 +250,7 @@ export class DestinoSobDemandaPg implements DestinoSobDemanda {
   }
 
   async exclusoes(unidade: string): Promise<ExclusoesPii> {
-    const r = await this.pool.query(
-      `SELECT id_cliente::text AS id, doc_hash FROM ${this.t('lgpd_exclusoes')}
-       WHERE unidade = $1 OR (unidade IS NULL AND doc_hash IS NOT NULL)`,
-      [unidade],
-    );
-    const ex: ExclusoesPii = { clientes: new Set(), docHashes: new Set() };
-    for (const x of r.rows) {
-      if (x.doc_hash) ex.docHashes.add(x.doc_hash);
-      else if (x.id) ex.clientes.add(x.id);
-    }
-    return ex;
+    return lerExcluidosPg(this.pool, this.schema, unidade);
   }
 
   async gravar(unidade: string, lote: LoteSobDemanda, iniciadoEm: Date): Promise<void> {
