@@ -833,6 +833,7 @@ describe("reservas INTRADIA (fora da janela, a cada N min)", () => {
     s.relogio = () => agora;
     const p1 = s.cicloReservas(agora);
     await s.cicloReservas(agora + 60 * 60_000); // a 1ª ainda está rodando
+    await new Promise((r) => setImmediate(r)); // a 1ª chega à leitura (depois de ler as exclusões LGPD)
     soltar();
     await p1;
     assert.equal(pool.leituras.length, 1);
