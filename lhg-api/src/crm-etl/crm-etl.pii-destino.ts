@@ -6,6 +6,7 @@
  */
 import { Pool } from 'pg';
 import { opcoesConexao } from './crm-etl.destino';
+import { lerExcluidosPg } from './crm-etl.lgpd';
 import { ContagensPii, ExclusoesPii, ModoPii, RawClientePii } from './crm-etl.pii';
 
 export interface ExecucaoPii {
@@ -112,17 +113,7 @@ export class DestinoPiiPg implements DestinoPii {
   }
 
   async exclusoes(unidade: string): Promise<ExclusoesPii> {
-    const r = await this.pool.query(
-      `SELECT id_cliente::text AS id, doc_hash FROM ${this.t('lgpd_exclusoes')}
-       WHERE unidade = $1 OR (unidade IS NULL AND doc_hash IS NOT NULL)`,
-      [unidade],
-    );
-    const ex: ExclusoesPii = { clientes: new Set(), docHashes: new Set() };
-    for (const x of r.rows) {
-      if (x.doc_hash) ex.docHashes.add(x.doc_hash);
-      else if (x.id) ex.clientes.add(x.id);
-    }
-    return ex;
+    return lerExcluidosPg(this.pool, this.schema, unidade);
   }
 
   async ultimaCompletaOk(unidade: string): Promise<Date | null> {
