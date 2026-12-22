@@ -488,12 +488,23 @@ export const SQL_CONTATO = `
 // ETL (crm-etl.transformar): pessoas de col_locacaoapartamento_cliente com
 // cliente, da 1ª perna da cadeia (a raiz, maior n) para a última e, na perna,
 // pela ordem do Automo (nulas por último; a Altana não tem a coluna, por isso o
-// to_jsonb) e pelo id_cliente. O 1º é o titular. A cadeia sobe da locação do
-// check-out até a raiz. Fora da janela, o documento nem é lido (WHERE).
+// to_jsonb) e pelo id_cliente. O 1º é o titular. Aceita QUALQUER perna de uma
+// troca de suíte: desce das TRANSFERIDAs até a última perna, que é a que precisa
+// estar FINALIZADA e na janela, e de lá a cadeia sobe até a raiz. Fora da janela, o
+// documento nem é lido (WHERE).
 export const SQL_TITULAR = `
-  WITH RECURSIVE c AS (
-    SELECT id_apartamentostate AS id, id_locacaoorigem AS origem, 0 AS n
+  WITH RECURSIVE desce AS (
+    SELECT id_apartamentostate AS id, fimocupacaotipo AS tipo, 0 AS n
     FROM locacaoapartamento WHERE id_apartamentostate = $1::int
+    UNION ALL
+    SELECT l.id_apartamentostate, l.fimocupacaotipo, d.n + 1
+    FROM locacaoapartamento l JOIN desce d ON l.id_locacaoorigem = d.id
+    WHERE d.tipo = 'TRANSFERIDA' AND d.n < 50
+  ), fim AS (
+    SELECT id FROM desce ORDER BY n DESC, id DESC LIMIT 1
+  ), c AS (
+    SELECT id_apartamentostate AS id, id_locacaoorigem AS origem, 0 AS n
+    FROM locacaoapartamento WHERE id_apartamentostate = (SELECT id FROM fim)
     UNION ALL
     SELECT l.id_apartamentostate, l.id_locacaoorigem, c.n + 1
     FROM locacaoapartamento l JOIN c ON l.id_apartamentostate = c.origem
@@ -504,7 +515,7 @@ export const SQL_TITULAR = `
     FROM locacaoapartamento la
     JOIN apartamentostate s ON s.id = la.id_apartamentostate
     JOIN apartamento a ON a.id = s.id_apartamento
-    WHERE la.id_apartamentostate = $1::int AND a.id_categoriaapartamento = ANY($2::int[])
+    WHERE la.id_apartamentostate = (SELECT id FROM fim) AND a.id_categoriaapartamento = ANY($2::int[])
   )
   SELECT alvo.finalizada, alvo.liberada, t.id_cliente, t.doc
   FROM alvo

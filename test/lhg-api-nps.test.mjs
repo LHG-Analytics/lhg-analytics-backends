@@ -1347,3 +1347,80 @@ describe("HTTP de ponta a ponta (/nps/v1/*)", () => {
     assert.ok(!tudo.includes(E164_FICTICIO) && !tudo.includes("900000001") && !tudo.includes("90000-0001"));
   });
 });
+
+// H na troca de suíte: o SQL de verdade, num Postgres descartável (só com
+// TEST_DATABASE_URL). Dados fictícios. Tabelas mínimas do Automo.
+describe("SQL_TITULAR na troca de suíte (Pg)", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const schema = `nps_teste_${crypto.randomBytes(4).toString("hex")}`;
+  const DESDE = "2026-12-19T12:00:00";
+  let c;
+  const h = async (id) => (await c.query(svc.SQL_TITULAR, [id, [9], DESDE])).rows[0];
+  // [id, origem, tipo, fim, clientes na ordem]
+  const PERNAS = [
+    [10, null, "FINALIZADA", "2026-12-22 07:00", [501]], // sem troca
+    [20, null, "TRANSFERIDA", "2026-12-21 21:00", [502, 503]], // 1 troca
+    [21, 20, "FINALIZADA", "2026-12-22 07:00", [503, 502]], // ordem invertida: vale a raiz
+    [30, null, "TRANSFERIDA", "2026-12-21 20:00", [504]], // 2 trocas
+    [31, 30, "TRANSFERIDA", "2026-12-21 22:00", [505]],
+    [32, 31, "FINALIZADA", "2026-12-22 08:00", [506]],
+    [40, null, "TRANSFERIDA", "2026-12-22 06:00", [507]], // troca ainda sem check-out
+    [41, 40, null, null, [507]],
+    [50, null, "TRANSFERIDA", "2026-12-10 06:00", [508]], // check-out fora da janela
+    [51, 50, "FINALIZADA", "2026-12-10 09:00", [508]],
+    [60, null, "TRANSFERIDA", "2026-12-22 06:00", [509]], // transferida sem a perna seguinte
+  ];
+
+  before(async () => {
+    c = new (require("pg").Client)({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(`CREATE SCHEMA ${schema}`);
+    await c.query(`SET search_path TO ${schema}; SET jit = off`); // conexão direta, só deste teste
+    await c.query(`
+      CREATE TABLE apartamento (id int, id_categoriaapartamento int);
+      CREATE TABLE apartamentostate (id int, id_apartamento int);
+      CREATE TABLE locacaoapartamento (id_apartamentostate int, id_locacaoorigem int, fimocupacaotipo text, datafinaldaocupacao timestamp);
+      CREATE TABLE col_locacaoapartamento_cliente (id_locacaoapartamento int, id_cliente int, ordem int);
+      CREATE TABLE cliente (id int);
+      CREATE TABLE pessoapapel (id int, id_pessoa int);
+      CREATE TABLE pessoa (id int, identificador text);
+      INSERT INTO apartamento VALUES (1, 9)`);
+    for (const [id, origem, tipo, fim, clientes] of PERNAS) {
+      await c.query("INSERT INTO apartamentostate VALUES ($1, 1)", [id]);
+      await c.query("INSERT INTO locacaoapartamento VALUES ($1, $2, $3, $4)", [id, origem, tipo, fim]);
+      for (const [i, cl] of clientes.entries()) await c.query("INSERT INTO col_locacaoapartamento_cliente VALUES ($1, $2, $3)", [id, cl, i]);
+    }
+    await c.query(`INSERT INTO cliente SELECT generate_series(501, 509);
+      INSERT INTO pessoapapel SELECT g, g FROM generate_series(501, 509) g;
+      INSERT INTO pessoa SELECT g, 'doc' || g FROM generate_series(501, 509) g`);
+  });
+  after(async () => {
+    await c?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined);
+    await c?.end();
+  });
+
+  const ok = (id) => ({ finalizada: true, liberada: true, id_cliente: String(id), doc: `doc${id}` });
+
+  test("sem troca: igual a antes", async () => {
+    assert.deepEqual(await h(10), ok(501));
+  });
+  test("uma troca: a inicial e a final dão o MESMO titular (o da raiz)", async () => {
+    assert.deepEqual(await h(20), ok(502));
+    assert.deepEqual(await h(21), ok(502));
+  });
+  test("duas trocas seguidas: inicial, do meio e final dão o mesmo titular", async () => {
+    for (const id of [30, 31, 32]) assert.deepEqual(await h(id), ok(504), String(id));
+  });
+  test("troca sem check-out: nunca finalizada, nem lê o titular", async () => {
+    for (const id of [40, 41, 60]) {
+      const r = await h(id);
+      assert.ok(!r.finalizada && !r.liberada, String(id));
+      assert.deepEqual([r.id_cliente, r.doc], [null, null]);
+    }
+  });
+  test("a janela é a do check-out final, por qualquer perna", async () => {
+    for (const id of [50, 51]) assert.deepEqual(await h(id), { finalizada: true, liberada: false, id_cliente: null, doc: null });
+  });
+  test("locação inexistente: nenhuma linha (vira nao_encontrada)", async () => {
+    assert.equal(await h(99999), undefined);
+  });
+});
