@@ -94,7 +94,7 @@ describe("fila", () => {
 });
 
 describe("lote", () => {
-  test("raw.clientes = a MESMA linha do ETL (sem nome nem documento); PII cifrada; LGPD e sem pessoa", () => {
+  test("raw.clientes = a MESMA linha do ETL (sem nome nem documento); PII cifrada; LGPD (fora de tudo) e sem pessoa", () => {
     const linhas = [
       linhaAutomo(),
       linhaAutomo({ id_cliente: "102", id_pessoa: null, nome: null, doc: null }),
@@ -102,7 +102,7 @@ describe("lote", () => {
     ];
     const ex = { clientes: new Set(["103"]), docHashes: new Set() };
     const lote = sd.montarLoteSobDemanda("tout", 5, 1, linhas, CHAVES, ex);
-    assert.deepEqual(lote.contagens, { pedidos: 5, ja_existiam: 1, nao_encontrados: 1, clientes: 3, pii: 1, sem_pessoa: 1, excluidos_lgpd: 1 });
+    assert.deepEqual(lote.contagens, { pedidos: 5, ja_existiam: 1, nao_encontrados: 1, clientes: 2, pii: 1, sem_pessoa: 1, excluidos_lgpd: 1 });
     // A mesma função do ETL da noite.
     const un = tr.unidadeCrm("tout");
     assert.deepEqual(lote.clientes[0], tr.clienteRaw(un, CHAVES.hmac, linhaAutomo()));
@@ -311,7 +311,7 @@ describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATAB
     await d.gravar("tout", lote, new Date());
     await d.gravar("tout", lote, new Date()); // idempotente
     const cl = (await c.query(`SELECT id_cliente::int, doc_key_id, genero FROM ${schema}.clientes WHERE unidade = 'tout' ORDER BY 1`)).rows;
-    assert.deepEqual(cl.map((r) => [r.id_cliente, r.doc_key_id, r.genero]), [[55, null, null], [101, "k1", "F"], [103, "k1", "F"]]);
+    assert.deepEqual(cl.map((r) => [r.id_cliente, r.doc_key_id, r.genero]), [[55, null, null], [101, "k1", "F"]]);
     const pl = (await c.query(`SELECT id_cliente::int, nome_enc FROM ${schema}.clientes_pii WHERE unidade = 'tout'`)).rows;
     assert.deepEqual(pl.map((r) => r.id_cliente), [101]);
     assert.equal(pii.decifrar(AES_TESTE, pii.aadPii("tout", "101", "nome"), pl[0].nome_enc), NOME);

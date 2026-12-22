@@ -369,24 +369,23 @@ describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATAB
   const schema = `crm_raw_teste_${crypto.randomBytes(4).toString("hex")}`;
   let pg;
   let d;
+  let c;
   after(async () => {
     if (!pg) return;
     await d?.fechar();
-    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
-    await c.connect();
     await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await c.end();
   });
 
   test("DDL proposta + gravação, releitura e marca d'água", async () => {
     pg = require("pg");
-    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
     await c.connect();
     await c.query(raw.ddlRaw(schema));
     d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
     const e = entrada(cpfGerado(), cpfGerado());
     const cont = await d.gravar(exec(), tr.transformar(e));
-    assert.deepEqual(cont, { estadias: 2, clientes: 2, pessoas: 2, itens: 3, pacotes: 1, reservas: 2, reservasPacotes: 0 });
+    assert.deepEqual(cont, { estadias: 2, clientes: 2, pessoas: 2, itens: 3, pacotes: 1, reservas: 2, reservasPacotes: 0, excluidos_lgpd: 0 });
     e.itens = e.itens.filter((i) => i.id_item !== "1");
     await d.gravar(exec({ ate: "2026-11-18T00:00:00.000" }), tr.transformar(e));
     await d.gravar(exec({ ate: "2026-11-18T00:00:00.000" }), tr.transformar({ ...e, estadias: [], itens: [], pessoas: [], reservas: [{ ...e.reservas[0] }] }));
@@ -401,7 +400,6 @@ describe("destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATAB
     assert.equal(await d.marcaDagua("lush_ipiranga"), "2026-11-18T00:00:00.000");
     const [run] = await q(`SELECT status, contagens->>'itens' AS itens FROM ${schema}.etl_runs ORDER BY terminado_em LIMIT 1`);
     assert.deepEqual(run, { status: "ok", itens: "3" });
-    await c.end();
   });
 });
 
@@ -833,6 +831,7 @@ describe("reservas INTRADIA (fora da janela, a cada N min)", () => {
     s.relogio = () => agora;
     const p1 = s.cicloReservas(agora);
     await s.cicloReservas(agora + 60 * 60_000); // a 1ª ainda está rodando
+    await new Promise((r) => setImmediate(r)); // a 1ª chega à leitura (depois de ler as exclusões LGPD)
     soltar();
     await p1;
     assert.equal(pool.leituras.length, 1);
@@ -1152,6 +1151,10 @@ describe("F4 no destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST
     ]);
     // de novo, sem mudança: nada atualizado
     assert.deepEqual(await d.sincronizarNascimentos("lush_ipiranga", [{ id_cliente: "901", mes_nascimento: 7, dia_nascimento: 9 }]), { atualizados: 0, limpos: 0 });
+    // LGPD: o excluído não é atualizado nem limpo.
+    const exLgpd = new Set(["901"]);
+    assert.deepEqual(await d.sincronizarNascimentos("lush_ipiranga", [{ id_cliente: "901", mes_nascimento: 1, dia_nascimento: 2 }], exLgpd), { atualizados: 0, limpos: 0 });
+    assert.deepEqual(await d.sincronizarNascimentos("lush_ipiranga", [], exLgpd), { atualizados: 0, limpos: 0 });
 
     const un = tr.unidadeCrm("lush_ipiranga");
     const linha = (id, ativo = true) => tr.colaboradorRaw(un, CHAVE, { id_colaborador: id, doc: cpfGerado(), celular: TEL, telefone1: null, telefone2: null, email: null, ativo, desligado_em: ativo ? null : "2026-12-01" });

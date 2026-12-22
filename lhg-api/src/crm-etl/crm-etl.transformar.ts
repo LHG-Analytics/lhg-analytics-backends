@@ -7,6 +7,7 @@
 import * as moment from 'moment-timezone';
 import { TenantConfig } from '../tenant/tenant.interfaces';
 import { docHash, normalizarDocumento, TipoDocumento } from './crm-etl.doc';
+import { estaExcluido, ExcluidosLgpd } from './crm-etl.lgpd';
 import { ehPacote, grupoDoItem } from './crm-etl.grupos';
 import { FonteGenero, Genero, generoDe } from './crm-etl.genero';
 import { MotivoExclusao, motivoExclusao } from './crm-etl.motivo';
@@ -260,6 +261,8 @@ export interface LoteRaw {
   reservasPacotes: RawReservaPacote[];
   /** Reservas cujos pacotes foram LIDOS neste bloco (o destino substitui só elas). */
   idsReservasComPacotes: string[];
+  /** LGPD: ids de cliente excluídos que apareceram no lote (só ids internos, para contar e não enfileirar). */
+  idsExcluidos: string[];
   checksums: Record<string, ChecksumDia>;
 }
 
@@ -322,7 +325,14 @@ export interface EntradaTransformar {
   generos?: ReadonlyMap<string, Genero>;
   /** Pacotes das reservas do lote; ausente = não lidos (sem permissão): nada é substituído. */
   pacotesReserva?: LinhaPacoteReserva[];
+  /**
+   * LGPD: quem pediu exclusão não tem raw.clientes e os atributos pessoais de
+   * pessoas/reservas saem anonimizados (a linha continua, para as contagens).
+   */
+  excluidos?: ExcluidosLgpd;
 }
+
+const HASH_NULO: Hash = { doc_hash: null, doc_tipo: null, doc_key_id: null };
 
 /** doc_hash (HMAC) do documento, com a chave ATUAL; sem documento válido, tudo nulo. */
 export function hashDoc(un: UnidadeCrm, chave: { id: string; segredo: string }, doc: string | null): Hash {
@@ -419,6 +429,14 @@ export function colaboradorRaw(un: UnidadeCrm, chave: { id: string; segredo: str
 export function transformar(e: EntradaTransformar): LoteRaw {
   const un = unidadeCrm(e.tenant.slug);
   const hash = (doc: string | null): Hash => hashDoc(un, e.chave, doc);
+  const idsExcluidos = new Set<string>();
+  /** hash + marca de excluído (id_cliente OU doc_hash calculado agora, com a chave atual). */
+  const hashLgpd = (idCliente: string | null, doc: string | null): { h: Hash; excluido: boolean } => {
+    const h = hash(doc);
+    if (!e.excluidos || !estaExcluido(idCliente, h.doc_hash, e.excluidos)) return { h, excluido: false };
+    if (idCliente != null) idsExcluidos.add(String(idCliente));
+    return { h: HASH_NULO, excluido: true };
+  };
 
   // Locação (qualquer perna da cadeia) → raiz da estadia.
   const raizDe = new Map<string, string>();
@@ -490,21 +508,20 @@ export function transformar(e: EntradaTransformar): LoteRaw {
     for (const p of lista) {
       if (vistos.has(p.id_cliente)) continue;
       vistos.add(p.id_cliente);
-      const h = hash(p.doc);
-      const temTel = telefoneValido(p.celular, p.telefone1, p.telefone2);
-      const temEmail = emailValido(p.email);
+      const { h, excluido } = hashLgpd(p.id_cliente, p.doc);
+      // Excluído (LGPD): a linha fica (conta qtd_pessoas e define o titular), sem atributo pessoal.
       pessoas.push({
         unidade: un.slug,
         id_estadia: raiz,
         id_cliente: p.id_cliente,
-        id_pessoa: p.id_pessoa,
+        id_pessoa: excluido ? null : p.id_pessoa,
         ordem: vistos.size,
         papel: vistos.size === 1 ? 'titular' : 'acompanhante',
         ...h,
-        tem_telefone: temTel,
-        tem_email: temEmail,
+        tem_telefone: excluido ? false : telefoneValido(p.celular, p.telefone1, p.telefone2),
+        tem_email: excluido ? false : emailValido(p.email),
       });
-      clientes.set(p.id_cliente, clienteRaw(un, e.chave, p, e.generos));
+      if (!excluido) clientes.set(p.id_cliente, clienteRaw(un, e.chave, p, e.generos));
     }
   }
 
@@ -516,6 +533,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
     if (raiz && !r.cancelada && !reservaDa.has(raiz)) reservaDa.set(raiz, r);
     const criada = r.criada ? moment.utc(r.criada, 'YYYY-MM-DDTHH:mm:ss.SSS') : null;
     const inicio = r.inicio ? moment.utc(r.inicio, 'YYYY-MM-DDTHH:mm:ss.SSS') : null;
+    const hashReserva = hashLgpd(r.id_cliente, r.doc).h;
     reservas.push({
       unidade: un.slug,
       id_reserva: r.id_reserva,
@@ -538,7 +556,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       valor_deposito: r.valor_deposito ?? null,
       categoria_reservada_id: r.categoria_reservada_id ?? null,
       categoria_reservada: r.categoria_reservada ?? null,
-      ...hash(r.doc),
+      ...hashReserva,
     });
   }
 
@@ -622,6 +640,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
     reservas,
     reservasPacotes,
     idsReservasComPacotes,
+    idsExcluidos: [...idsExcluidos],
     checksums,
   };
 }
