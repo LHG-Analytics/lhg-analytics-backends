@@ -48,6 +48,8 @@ export interface DestinoCrm {
    * SÓ das reservas lidas (raw.reservas_pacotes; tabela ausente = pula).
    */
   gravarReservas(unidade: string, reservas: LoteRaw['reservas'], pacotes?: PacotesDasReservas): Promise<number>;
+  /** Códigos de cupom das campanhas (view raw.cupons_campanha do CRM), como estão lá. */
+  cuponsCampanha(): Promise<string[]>;
   /** Colunas OPCIONAIS da tabela que ainda não existem no destino. */
   colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]>;
   /** F4: as colunas do aniversário e a tabela de colaboradores já existem no destino? */
@@ -87,6 +89,12 @@ const LOTE_SQL = 1000;
 /** A tabela só com as colunas que existem no destino (as opcionais ausentes saem). */
 export function semAusentes(t: TabelaRaw, ausentes: ReadonlySet<string>): TabelaRaw {
   return ausentes.size ? { ...t, colunas: t.colunas.filter((c) => !ausentes.has(c.nome)) } : t;
+}
+
+/** Colunas que ficam fora desta gravação: as ausentes no destino e as `soSeEnviada` que as linhas não trazem. */
+function foraDaGravacao(t: TabelaRaw, linhas: object[], ausentes: ReadonlySet<string>): ReadonlySet<string> {
+  const naoEnviadas = t.colunas.filter((c) => c.soSeEnviada && !linhas.some((l) => c.nome in l)).map((c) => c.nome);
+  return new Set([...ausentes, ...naoEnviadas]);
 }
 
 /**
@@ -170,6 +178,12 @@ export class DestinoPg implements DestinoCrm {
     return [...(await this.ausentes(this.pool, TABELAS_RAW[tabela]))];
   }
 
+  /** Fora de transação (pool em modo transação: nada de SET de sessão). */
+  async cuponsCampanha(): Promise<string[]> {
+    const r = await this.pool.query(`SELECT codigo FROM ${this.t('cupons_campanha')}`);
+    return r.rows.map((x: { codigo: string }) => x.codigo);
+  }
+
   async gravarReservas(unidade: string, reservas: LoteRaw['reservas'], pacotes?: PacotesDasReservas): Promise<number> {
     const cli = await this.pool.connect();
     try {
@@ -177,7 +191,7 @@ export class DestinoPg implements DestinoCrm {
       const trava = await cli.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok', [`crm_etl:${unidade}`]);
       if (!trava.rows[0]?.ok) throw new Error('crm_etl: outra gravação da unidade em andamento');
       const t = TABELAS_RAW.reservas;
-      const sql = this.sqlUpsert(semAusentes(t, await this.ausentes(cli, t)));
+      const sql = this.sqlUpsert(semAusentes(t, foraDaGravacao(t, reservas, await this.ausentes(cli, t))));
       for (let i = 0; i < reservas.length; i += LOTE_SQL) {
         await cli.query(sql, [JSON.stringify(reservas.slice(i, i + LOTE_SQL))]);
       }
@@ -311,7 +325,7 @@ export class DestinoPg implements DestinoCrm {
           ]);
         }
         // Coluna nova ainda não criada pela migration do CRM: grava sem ela.
-        const sql = this.sqlUpsert(semAusentes(t, await this.ausentes(cli, t)));
+        const sql = this.sqlUpsert(semAusentes(t, foraDaGravacao(t, linhas, await this.ausentes(cli, t))));
         for (let i = 0; i < linhas.length; i += LOTE_SQL) {
           await cli.query(sql, [JSON.stringify(linhas.slice(i, i + LOTE_SQL))]);
         }
@@ -410,7 +424,11 @@ export class DestinoMemoria implements DestinoCrm {
       const antes = tab.get(chave);
       const nova = { ...linha };
       for (const n of ausentes) delete nova[n];
-      if (antes) for (const c of t.colunas) if (c.manterSeNulo && nova[c.nome] == null) nova[c.nome] = antes[c.nome];
+      if (antes)
+        for (const c of t.colunas) {
+          const naoEnviada = c.soSeEnviada && !(c.nome in nova);
+          if ((naoEnviada || (c.manterSeNulo && nova[c.nome] == null)) && c.nome in antes) nova[c.nome] = antes[c.nome];
+        }
       tab.set(chave, nova);
     }
   }
@@ -429,6 +447,18 @@ export class DestinoMemoria implements DestinoCrm {
       this.tabelas.set(tp.nome, tabP);
     }
     return reservas.length;
+  }
+
+  /** raw.cupons_campanha (testes): vazia = ainda não criada ou sem campanhas. */
+  cupons: string[] = [];
+  /** Simula falha ao ler a view (inexistente, sem permissão...). */
+  falharCupons = false;
+  leiturasCupons = 0;
+
+  async cuponsCampanha(): Promise<string[]> {
+    this.leiturasCupons++;
+    if (this.falharCupons) throw Object.assign(new Error('cupons_campanha indisponível'), { code: '42P01' });
+    return [...this.cupons];
   }
 
   async colunasAusentes(tabela: keyof typeof TABELAS_RAW): Promise<string[]> {
