@@ -111,6 +111,15 @@ export function decidir(anterior: EstadoAlerta | null, s: StatusReplica, hojeSp:
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
+/**
+ * Namespaces de produção (KpiCacheService.ambiente): o CACHE_PREFIX "prod" e, se
+ * ele faltar, o nome do serviço de produção no Render.
+ */
+const AMBIENTES_PRODUCAO: ReadonlySet<string> = new Set(['prod', 'lhg-analytics-backends']);
+
+/** Só a produção manda e-mail de alerta; homologação e PC local só registram no log. */
+export const enviaEmail = (ambiente: string): boolean => AMBIENTES_PRODUCAO.has(ambiente);
+
 /** Assunto e corpo do e-mail (texto e HTML simples). `ambiente` ≠ prod aparece no assunto. */
 export function montarEmail(aviso: Exclude<Aviso, null>, s: StatusReplica, ambiente: string) {
   const tag = ambiente === 'prod' ? '' : `[${ambiente.toUpperCase()}] `;

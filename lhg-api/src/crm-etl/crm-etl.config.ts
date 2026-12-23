@@ -15,6 +15,7 @@
  *   CRM_ETL_RECARGA_RESERVAS_DESDE  opcional (YYYY-MM-DD): na janela, relê SÓ raw.reservas criadas ou
  *                            com início desde esta data, uma vez por processo e unidade, sem linha em
  *                            etl_runs (não mexe na marca d'água). Para colunas novas; depois, remover.
+ *                            Espera a coluna cupom_codigo e a view raw.cupons_campanha com códigos.
  *   CRM_ETL_RESERVAS_INTERVALO_MIN  carga INTRADIA só de raw.reservas, FORA da janela: a cada N minutos
  *                            (padrão 30; 0 = desligada; aceita 15 a 240; inválido = desligada, sem
  *                            desligar o ETL). Relê as reservas criadas ou com início nos últimos 2 dias

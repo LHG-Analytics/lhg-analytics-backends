@@ -11,6 +11,7 @@ require("reflect-metadata");
 delete process.env.REDIS_URL;
 process.env.RESEND_API_KEY = "re_teste_ficticio";
 delete process.env.ALERTA_REPLICA_PARA;
+process.env.CACHE_PREFIX = "prod"; // só a produção envia e-mail
 const regras = require("../lhg-api/dist/replica/replica.regras.js");
 const { ReplicaService } = require("../lhg-api/dist/replica/replica.service.js");
 const { ReplicaController } = require("../lhg-api/dist/replica/replica.controller.js");
@@ -64,6 +65,75 @@ describe("regras", () => {
     assert.equal(regras.haQuanto(150), "há 2 h");
     assert.equal(regras.haQuanto(45), "há 45 min");
   });
+});
+
+describe("só a produção envia e-mail", () => {
+  const comPrefixo = (valores, fn) => async () => {
+    const antes = {};
+    for (const [k, v] of Object.entries(valores)) {
+      antes[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try {
+      await fn();
+    } finally {
+      for (const [k, v] of Object.entries(antes)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+  // Mesma queda e volta em qualquer ambiente, COM a chave do Resend; o que muda é o envio.
+  async function quedaEVolta() {
+    let fora = true;
+    const pool = {
+      async query(slug) {
+        if (fora && slug === "getan_garavelo") throw new Error("connect ECONNREFUSED");
+        return [{ replica: true, ultimo: "2026-11-26T14:58:00Z", atraso_s: 120 }];
+      },
+    };
+    const s = new ReplicaService(pool, new KpiCacheService());
+    const assuntos = [];
+    const logs = [];
+    s.logger = { log: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) };
+    s.enviarHttp = async (_url, init) => {
+      assuntos.push(JSON.parse(init.body).subject);
+      return { ok: true, status: 200 };
+    };
+    s.agora = () => new Date("2026-11-26T15:00:00Z");
+    await s.verificar();
+    await s.verificar(); // mesmo dia: não repete
+    fora = false;
+    await s.verificar();
+    return { assuntos, logs };
+  }
+
+  const PROD_URL = "https://lhg-analytics-backends.onrender.com";
+  const DEV_URL = "https://lhg-analytics-backends-developer.onrender.com";
+  for (const [nome, env] of [
+    ["CACHE_PREFIX=prod", { CACHE_PREFIX: "prod", RENDER_EXTERNAL_URL: undefined }],
+    ["sem CACHE_PREFIX, no serviço de produção", { CACHE_PREFIX: undefined, RENDER_EXTERNAL_URL: PROD_URL }],
+  ]) {
+    test(`produção (${nome}): queda e volta saem por e-mail, uma vez cada`, comPrefixo(env, async () => {
+      const { assuntos } = await quedaEVolta();
+      assert.equal(assuntos.length, 2);
+      assert.match(assuntos[0], /Garavelo sem conexão com a réplica/);
+      assert.match(assuntos[1], /Garavelo voltou ao normal/);
+    }));
+  }
+  for (const [nome, env] of [
+    ["CACHE_PREFIX=dev", { CACHE_PREFIX: "dev", RENDER_EXTERNAL_URL: undefined }],
+    ["sem CACHE_PREFIX, na homologação", { CACHE_PREFIX: undefined, RENDER_EXTERNAL_URL: DEV_URL }],
+    ["PC local", { CACHE_PREFIX: undefined, RENDER_EXTERNAL_URL: undefined }],
+  ]) {
+    test(`fora da produção (${nome}): nenhum e-mail, só log, uma vez cada`, comPrefixo(env, async () => {
+      const { assuntos, logs } = await quedaEVolta();
+      assert.deepEqual(assuntos, []);
+      assert.equal(logs.filter((l) => /'atrasada' só no log/.test(l)).length, 1);
+      assert.equal(logs.filter((l) => /'normalizou' só no log/.test(l)).length, 1);
+    }));
+  }
 });
 
 describe("serviço e rota", () => {

@@ -110,6 +110,8 @@ export interface LinhaReserva {
   valor_deposito?: string | null;
   categoria_reservada_id?: number | null;
   categoria_reservada?: string | null;
+  /** Código BRUTO da observação (CUPOM_SQL): nunca gravado sem passar por cupomCodigo. */
+  cupom_codigo?: string | null;
 }
 
 // ── Linhas do raw ──────────────────────────────────────────────────────────
@@ -243,6 +245,8 @@ export interface RawReserva extends Hash {
   /** Categoria reservada: a da reserva ou, sem ela, a ATUAL da suíte reservada. */
   categoria_reservada_id: number | null;
   categoria_reservada: string | null;
+  /** Código de campanha ou OUTRO_CUPOM; ausente quando a lista de campanhas não foi lida. */
+  cupom_codigo?: string | null;
 }
 /** Conferência por dia comercial: o CRM recalcula das próprias tabelas e compara. */
 export interface ChecksumDia {
@@ -330,6 +334,27 @@ export interface EntradaTransformar {
    * pessoas/reservas saem anonimizados (a linha continua, para as contagens).
    */
   excluidos?: ExcluidosLgpd;
+  /** Códigos das campanhas (listaCupons); ausente/vazio = indisponível: cupom_codigo não é enviado. */
+  cupons?: ReadonlySet<string> | null;
+}
+
+/** Marcador de cupom cujo código não é de campanha (ou é ilegível). */
+export const OUTRO_CUPOM = 'OUTRO_CUPOM';
+const normalizarCupom = (v: string | null | undefined) => (v ?? '').trim().toUpperCase();
+
+/** A lista de campanhas do CRM normalizada; OUTRO_CUPOM não vale como campanha. */
+export function listaCupons(codigos: (string | null)[]): Set<string> {
+  return new Set(codigos.map(normalizarCupom).filter((c) => c && c !== OUTRO_CUPOM));
+}
+
+/**
+ * O que vai para o CRM: o código só se for de campanha; qualquer outro (pode ter
+ * nome de pessoa) vira OUTRO_CUPOM. Sem marcador, null.
+ */
+export function cupomCodigo(bruto: string | null | undefined, cupons: ReadonlySet<string>): string | null {
+  const c = normalizarCupom(bruto);
+  if (!c) return null;
+  return cupons.has(c) ? c : OUTRO_CUPOM;
 }
 
 const HASH_NULO: Hash = { doc_hash: null, doc_tipo: null, doc_key_id: null };
@@ -559,6 +584,7 @@ export function transformar(e: EntradaTransformar): LoteRaw {
       valor_deposito: r.valor_deposito ?? null,
       categoria_reservada_id: r.categoria_reservada_id ?? null,
       categoria_reservada: r.categoria_reservada ?? null,
+      ...(e.cupons?.size ? { cupom_codigo: cupomCodigo(r.cupom_codigo, e.cupons) } : {}),
       ...hashReserva,
     });
   }

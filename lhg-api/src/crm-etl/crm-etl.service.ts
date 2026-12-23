@@ -44,6 +44,9 @@ import {
   LinhaPacoteReserva,
   LinhaPessoa,
   LinhaReserva,
+  listaCupons,
+  OUTRO_CUPOM,
+  RawReserva,
   transformar,
   unidadeCrm,
 } from './crm-etl.transformar';
@@ -88,6 +91,13 @@ export const CRM_ETL_DICIONARIO_TTL_MS = 24 * 3600_000;
 /** Soma/subtrai em texto local (sem fuso), sem passar por horário de verão. */
 const somar = (local: string, n: number, un: 'days' | 'months') => moment.utc(local, FMT).add(n, un).format(FMT);
 
+/** Só contagens para o log (nunca o código); vazio se o cupom não foi enviado. */
+function contagemCupons(reservas: RawReserva[]): string {
+  if (!reservas.some((r) => 'cupom_codigo' in r)) return '';
+  const outros = reservas.filter((r) => r.cupom_codigo === OUTRO_CUPOM).length;
+  return ` cupons=${reservas.filter((r) => r.cupom_codigo).length - outros} outros=${outros}`;
+}
+
 @Injectable()
 export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(CrmEtlService.name);
@@ -112,6 +122,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
   private recargaFeita = new Set<string>();
   /** Recarga esperando as colunas novas: avisa uma vez por processo. */
   private recargaAvisada = false;
+  /** Lista de campanhas indisponível: avisa uma vez por processo. */
+  private cuponsAvisado = false;
   /** M1 ausente: avisa uma vez por dia, sem falhar. */
   private piiSemTabelaAvisado: string | null = null;
   /** Unidade → dia (São Paulo) da última passada F4 (aniversário + colaboradores) ok. */
@@ -193,7 +205,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           if (!dentroDaJanela(moment.tz(this.relogio(), 'America/Sao_Paulo').hours(), this.config.janela)) break;
           try {
             if (await this.recarregarReservas(slug, agoraMs)) this.recargaFeita.add(slug);
-            else break; // colunas ainda não existem no destino: tenta no próximo ciclo
+            else break; // colunas ou lista de campanhas ainda indisponíveis: tenta no próximo ciclo
           } catch {
             // já registrado em recarregarReservas(); tenta de novo no próximo ciclo
           }
@@ -255,7 +267,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
    * Relê SÓ as reservas da unidade criadas ou com início desde
    * CRM_ETL_RECARGA_RESERVAS_DESDE até agora e faz upsert em raw.reservas, sem
    * linha em etl_runs. Retorna false (sem ler nada) enquanto as colunas novas
-   * não existirem no destino. Log só com contagens.
+   * não existirem no destino ou a lista de campanhas (cupom_codigo) não estiver
+   * disponível. Log só com contagens.
    */
   async recarregarReservas(slug: string, agoraMs: number): Promise<boolean> {
     const ausentes = await this.destino!.colunasAusentes('reservas');
@@ -264,13 +277,16 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       this.recargaAvisada = true;
       return false;
     }
+    // Sem a lista, a recarga seria dada como feita sem os cupons.
+    const cupons = await this.cuponsDe();
+    if (!cupons) return false;
     const desde = `${this.config.recargaReservasDesde}T00:00:00.000`;
     const ate = moment.tz(agoraMs, unidadeCrm(slug).fuso).format(FMT);
     const t0 = Date.now();
     try {
-      const { reservas: n } = await this.lerEGravarReservas(slug, desde, ate, false);
+      const r = await this.lerEGravarReservas(slug, desde, ate, false, cupons);
       this.logger.log(
-        `crm_etl.recarga_reservas unidade=${slug} desde=${desde} ate=${ate} reservas=${n} ms=${Date.now() - t0}`,
+        `crm_etl.recarga_reservas unidade=${slug} desde=${desde} ate=${ate} reservas=${r.reservas}${r.cupons} ms=${Date.now() - t0}`,
       );
       return true;
     } catch (e) {
@@ -293,7 +309,8 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
     desde: string,
     ate: string,
     comPacotes: boolean,
-  ): Promise<{ reservas: number; pacotes: number | null; clientes: number[]; excluidos: number }> {
+    cuponsLidos?: ReadonlySet<string>,
+  ): Promise<{ reservas: number; pacotes: number | null; clientes: number[]; excluidos: number; cupons: string }> {
     const tenant = getTenant(slug);
     if (!tenant) throw new Error(`crm_etl: unidade desconhecida ${slug}`);
     // LGPD: sem ler as exclusões, esta unidade não grava nesta execução.
@@ -315,6 +332,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       tabelas: new Map(),
       pacotesReserva,
       excluidos,
+      cupons: cuponsLidos ?? (await this.cuponsDe()),
     });
     const idsExcluidos = new Set(lote.idsExcluidos);
     const n = await this.destino!.gravarReservas(
@@ -328,6 +346,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       // Excluído (LGPD) não vai para a fila da carga sob demanda.
       clientes: reservas.filter((r) => !idsExcluidos.has(String(r.id_cliente))).map((r) => Number(r.id_cliente)),
       excluidos: idsExcluidos.size,
+      cupons: contagemCupons(lote.reservas),
     };
   }
 
@@ -384,7 +403,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       // Cliente novo de reserva futura: vai para a carga sob demanda (descarta quem já está no CRM).
       this.fila.enfileirar(slug, r.clientes);
       this.logger.log(
-        `crm_etl.reservas_intradia unidade=${slug} reservas=${r.reservas} pacotes=${r.pacotes ?? 'sem_leitura'} excluidos_lgpd=${r.excluidos} ms=${Date.now() - t0}`,
+        `crm_etl.reservas_intradia unidade=${slug} reservas=${r.reservas} pacotes=${r.pacotes ?? 'sem_leitura'} excluidos_lgpd=${r.excluidos}${r.cupons} ms=${Date.now() - t0}`,
       );
       return true;
     } catch (e) {
@@ -498,6 +517,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
         generos: pessoas.length ? await this.dicionarioDe(slug) : undefined,
         pacotesReserva,
         excluidos,
+        cupons: await this.cuponsDe(),
       });
       const contagens = await this.destino!.gravar(exec, lote);
       this.logger.log(
@@ -505,6 +525,7 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
           Object.entries(contagens)
             .map(([k, v]) => `${k}=${v}`)
             .join(' ') +
+          contagemCupons(lote.reservas) +
           ` ms=${Date.now() - t0}`,
       );
       return contagens;
@@ -618,6 +639,26 @@ export class CrmEtlService implements OnApplicationBootstrap, OnModuleDestroy {
       await destino.registrarErro(exec, codigo).catch(() => undefined);
       throw e;
     }
+  }
+
+  /**
+   * Códigos das campanhas, relidos a cada execução (pega campanha nova). Null =
+   * não enviar cupom_codigo: coluna ainda não criada (nem consulta a lista) ou
+   * lista vazia/ilegível. Nunca derruba a carga.
+   */
+  private async cuponsDe(): Promise<ReadonlySet<string> | null> {
+    let motivo = 'lista_vazia';
+    try {
+      if ((await this.destino!.colunasAusentes('reservas')).includes('cupom_codigo')) return null;
+      const cupons = listaCupons(await this.destino!.cuponsCampanha());
+      if (cupons.size) return cupons;
+    } catch (e) {
+      const err = e as { code?: string; name?: string };
+      motivo = `${err.name ?? 'Error'}${err.code ? `:${err.code}` : ''}`;
+    }
+    if (!this.cuponsAvisado) this.logger.warn(`crm_etl.cupons_indisponiveis (cupom_codigo não enviado) erro=${motivo}`);
+    this.cuponsAvisado = true;
+    return null;
   }
 
   /**
