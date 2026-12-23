@@ -23,6 +23,8 @@ export interface Coluna {
    * não depende da ordem em relação à migration.
    */
   opcional?: boolean;
+  /** Só entra na gravação quando as linhas trazem o campo (sem ele, o valor do destino não muda). */
+  soSeEnviada?: boolean;
 }
 
 export interface TabelaRaw {
@@ -186,6 +188,9 @@ export const TABELAS_RAW: Record<
       nova('valor_deposito', 'numeric(15,2)'),
       nova('categoria_reservada_id', 'integer'), // categoria da reserva ou, sem ela, a ATUAL da suíte reservada
       nova('categoria_reservada', 'text'), // categoriaapartamento.descricao
+      // Código do cupom do site: um código de campanha (raw.cupons_campanha) ou OUTRO_CUPOM. Null não
+      // apaga o gravado; sem a lista de campanhas, o campo nem é enviado.
+      { ...nova('cupom_codigo', 'text'), manterSeNulo: true, soSeEnviada: true },
       ...hash,
     ],
   },

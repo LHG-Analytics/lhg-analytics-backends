@@ -752,6 +752,7 @@ describe("reservas: desconto, categoria reservada e futuras (contrato 09/12)", (
     assert.equal(pool.chamadas.filter((c) => c.recarga).length, 0); // colunas ausentes: não lê
     const runs = d.runs.length;
     d.semColunas = new Set();
+    d.cupons = ["BACKTOLIV"];
     await s.ciclo(agora + 10 * 60_000);
     const rec = pool.chamadas.filter((c) => c.recarga);
     assert.equal(rec.length, 1);
@@ -1167,5 +1168,218 @@ describe("F4 no destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST
       { id: "2", ativo: false, tem_data: true, doc: true, tel: true },
       { id: "3", ativo: false, tem_data: true, doc: true, tel: true },
     ]);
+  });
+});
+
+// ── Cupom do site (raw.reservas.cupom_codigo) ────────────────────────────────
+const sqlm = require("../lhg-api/dist/crm-etl/crm-etl.sql.js");
+const CAMPANHAS = ["BACKTOLIV", "FIMDEANO10", "CONVITE20"];
+const FORA_DA_LISTA = "CODIGOFORA99";
+
+/** Entrada com 3 reservas: código de campanha, fora da lista e sem marcador. */
+function entradaCupom(cupons) {
+  const ent = entrada(cpfGerado(), cpfGerado());
+  const base = ent.reservas[0];
+  ent.reservas = [
+    { ...base, id_reserva: "70", cupom_codigo: "BACKTOLIV" },
+    { ...base, id_reserva: "71", cupom_codigo: FORA_DA_LISTA },
+    { ...base, id_reserva: "72", cupom_codigo: null },
+    { ...base, id_reserva: "73", cupom_codigo: "?" },
+  ];
+  return { ...ent, cupons };
+}
+const cupomDe = (d, id) => d.linhas("reservas").find((r) => String(r.id_reserva) === id)?.cupom_codigo;
+
+describe("cupom: transformar", () => {
+  test("lista normalizada; OUTRO_CUPOM na lista é ignorado", () => {
+    assert.deepEqual([...tr.listaCupons([" backtoliv ", "OUTRO_CUPOM", "", null, "BACKTOLIV"])], ["BACKTOLIV"]);
+  });
+  test("campanha passa; fora da lista e ilegível viram OUTRO_CUPOM; sem marcador, null", () => {
+    const lote = tr.transformar(entradaCupom(tr.listaCupons(CAMPANHAS)));
+    assert.deepEqual(lote.reservas.map((r) => r.cupom_codigo), ["BACKTOLIV", "OUTRO_CUPOM", null, "OUTRO_CUPOM"]);
+    assert.ok(!JSON.stringify(lote).includes(FORA_DA_LISTA));
+  });
+  test("sem lista (ausente, nula ou vazia): o campo nem existe e o código bruto não sai", () => {
+    for (const cupons of [undefined, null, new Set()]) {
+      const lote = tr.transformar(entradaCupom(cupons));
+      assert.ok(lote.reservas.every((r) => !("cupom_codigo" in r)));
+      assert.ok(!JSON.stringify(lote).includes(FORA_DA_LISTA));
+    }
+  });
+  test("coluna opcional, que não apaga com null e só vai quando enviada", () => {
+    const col = raw.TABELAS_RAW.reservas.colunas.find((c) => c.nome === "cupom_codigo");
+    assert.deepEqual([col.tipo, col.nulo, col.opcional, col.manterSeNulo, col.soSeEnviada], ["text", true, true, true, true]);
+    const up = dst.sqlUpsertRaw("raw", raw.TABELAS_RAW.reservas);
+    assert.match(up, /cupom_codigo = COALESCE\(EXCLUDED\.cupom_codigo, "raw"\."reservas"\.cupom_codigo\)/);
+  });
+  test("a observação só aparece no SQL dentro da extração do código", () => {
+    assert.ok(sqlm.SQL_RESERVAS.includes(`${sqlm.CUPOM_SQL} AS cupom_codigo`));
+    assert.doesNotMatch(sqlm.SQL_RESERVAS.replace(sqlm.CUPOM_SQL, ""), /r\.observacao/);
+  });
+});
+
+describe("cupom: serviço (destino em memória)", () => {
+  function preparar(d, extra = {}) {
+    const pool = poolFalso([]);
+    const orig = pool.queryWithParams;
+    const linhas = entradaCupom().reservas.map((r) => ({ ...r, loc: null }));
+    pool.queryWithParams = async (slug, sql, params) => (sql === sqlm.SQL_RESERVAS ? linhas : orig(slug, sql, params));
+    const s = new CrmEtlService(pool, d, config({ CRM_ETL_UNIDADES: "tout", CRM_ETL_BACKFILL_DESDE: "2026-12-01", ...extra }));
+    const logs = [];
+    for (const nivel of ["log", "warn", "error"]) s.logger[nivel] = (m) => logs.push(`${nivel} ${m}`);
+    return { s, logs };
+  }
+  const rodar = (s) => s.executar("tout", "incremental", "2026-12-01T00:00:00.000", "2026-12-10T00:00:00.000");
+  const semVazar = (logs) => {
+    for (const proibido of [FORA_DA_LISTA, "BACKTOLIV"]) assert.ok(logs.every((l) => !l.includes(proibido)));
+  };
+
+  test("grava campanha e OUTRO_CUPOM; log só com contagens; campanha nova vale na execução seguinte", async () => {
+    const d = new dst.DestinoMemoria();
+    d.cupons = [...CAMPANHAS];
+    const { s, logs } = preparar(d);
+    await rodar(s);
+    assert.deepEqual(["70", "71", "72", "73"].map((i) => cupomDe(d, i)), ["BACKTOLIV", "OUTRO_CUPOM", null, "OUTRO_CUPOM"]);
+    assert.ok(logs.some((l) => / cupons=1 outros=2 /.test(l)));
+    semVazar(logs);
+    d.cupons.push(FORA_DA_LISTA);
+    await rodar(s);
+    assert.equal(cupomDe(d, "71"), FORA_DA_LISTA); // OUTRO_CUPOM trocado por código da lista
+  });
+
+  test("null não apaga o código já gravado", async () => {
+    const d = new dst.DestinoMemoria();
+    d.cupons = [...CAMPANHAS];
+    const base = entradaCupom(tr.listaCupons(CAMPANHAS));
+    await d.gravarReservas("lush_ipiranga", tr.transformar(base).reservas);
+    base.reservas = base.reservas.map((r) => ({ ...r, cupom_codigo: null }));
+    await d.gravarReservas("lush_ipiranga", tr.transformar(base).reservas);
+    assert.equal(cupomDe(d, "70"), "BACKTOLIV");
+  });
+
+  for (const [nome, estragar, motivo] of [
+    ["lista vazia", (d) => (d.cupons = []), "lista_vazia"],
+    ["só OUTRO_CUPOM na lista", (d) => (d.cupons = ["OUTRO_CUPOM"]), "lista_vazia"],
+    ["view com erro", (d) => (d.falharCupons = true), "Error:42P01"],
+  ]) {
+    test(`${nome}: a carga segue, a coluna não é enviada, o gravado não muda e avisa 1x`, async () => {
+      const d = new dst.DestinoMemoria();
+      d.cupons = [...CAMPANHAS];
+      const { s, logs } = preparar(d);
+      await rodar(s);
+      estragar(d);
+      await rodar(s);
+      await rodar(s);
+      assert.equal(d.runs.filter((r) => r.status === "ok").length, 3);
+      assert.equal(cupomDe(d, "70"), "BACKTOLIV");
+      const avisos = logs.filter((l) => l.includes("cupons_indisponiveis"));
+      assert.equal(avisos.length, 1);
+      assert.ok(avisos[0].endsWith(`erro=${motivo}`));
+      semVazar(logs);
+    });
+  }
+
+  test("coluna ausente no destino: não lê a lista e grava sem ela", async () => {
+    const d = new dst.DestinoMemoria();
+    d.cupons = [...CAMPANHAS];
+    d.semColunas = new Set(["cupom_codigo"]);
+    const { s } = preparar(d);
+    await rodar(s);
+    assert.equal(d.leiturasCupons, 0);
+    assert.ok(d.linhas("reservas").length && d.linhas("reservas").every((l) => !("cupom_codigo" in l)));
+  });
+
+  test("intradia envia o cupom", async () => {
+    const d = new dst.DestinoMemoria();
+    d.cupons = [...CAMPANHAS];
+    const { s, logs } = preparar(d);
+    await s.cicloReservas(ms("2026-12-10T15:00:00-03:00"));
+    assert.equal(cupomDe(d, "70"), "BACKTOLIV");
+    assert.ok(logs.some((l) => l.includes("reservas_intradia") && l.includes("cupons=1 outros=2")));
+    semVazar(logs);
+  });
+
+  test("recarga aguarda a lista (sem ler o Automo) e depois grava os cupons", async () => {
+    const d = new dst.DestinoMemoria();
+    const { s, logs } = preparar(d, { CRM_ETL_RECARGA_RESERVAS_DESDE: "2026-12-01" });
+    const agora = ms("2026-12-10T03:00:00-03:00");
+    assert.equal(await s.recarregarReservas("tout", agora), false);
+    assert.equal(d.linhas("reservas").length, 0);
+    d.cupons = [...CAMPANHAS];
+    assert.equal(await s.recarregarReservas("tout", agora), true);
+    assert.equal(cupomDe(d, "70"), "BACKTOLIV");
+    semVazar(logs);
+  });
+});
+
+// A regex é a do Postgres (semântica diferente da do JavaScript): provada nele.
+describe("cupom: CUPOM_SQL no Postgres", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const CASOS = [
+    ["CUPOM", "CUPOM: BACKTOLIV (10% de desconto)", "BACKTOLIV"],
+    ["CUPON", "CUPON: FIMDEANO10 (10%)", "FIMDEANO10"],
+    ["minúsculas", "cupom: convite20 (20%)", "CONVITE20"],
+    ["depois de outro texto", "texto qualquer | CUPOM: BACKTOLIV (10%)", "BACKTOLIV"],
+    ["asterisco após o código", "CUPOM: BACKTOLIV* (10%)", "BACKTOLIV"],
+    ["sem descrição", "CUPOM: BACKTOLIV", "BACKTOLIV"],
+    ["em outra linha, com |", "texto\n| CUPOM: BACKTOLIV (10%)", "BACKTOLIV"],
+    ["texto casual", "cliente perguntou se tem cupom: amanhã", null],
+    ["palavra sem dois-pontos", "CUPOM de desconto informado na recepção", null],
+    ["ilegível", "CUPOM: ??? (10%)", "?"],
+    ["código com espaço", "CUPOM: DOIS NOMES (10%)", "?"],
+    ["marcador sem código", "CUPOM: ", "?"],
+    ["vazia", "", null],
+    ["nula", null, null],
+    ["sem desconto", "CUPOM: BACKTOLIV (10%)", null, 4, 0],
+    ["desconto nulo", "CUPOM: BACKTOLIV (10%)", null, 4, null],
+    ["outra origem", "CUPOM: BACKTOLIV (10%)", null, 1, 50],
+  ];
+  test("moldes reais, casos negativos, origem e desconto", async () => {
+    const pg = require("pg");
+    const c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    try {
+      for (const [nome, observacao, esperado, origem = 4, desconto = 50] of CASOS) {
+        const { rows } = await c.query(
+          `SELECT ${sqlm.CUPOM_SQL} AS cupom FROM (SELECT $1::text AS observacao, $2::int AS id_tipoorigemreserva, $3::numeric AS desconto_reserva) r`,
+          [observacao, origem, desconto],
+        );
+        assert.equal(rows[0].cupom, esperado, nome);
+      }
+    } finally {
+      await c.end();
+    }
+  });
+});
+
+describe("cupom: destino Pg", { skip: !process.env.TEST_DATABASE_URL && "sem TEST_DATABASE_URL" }, () => {
+  const schema = `raw_cupom_${crypto.randomBytes(4).toString("hex")}`;
+  let c;
+  let d;
+  after(async () => {
+    await c?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await c?.end();
+    await d?.fechar();
+  });
+  test("view ausente dá 42P01; grava, null não apaga, sem lista não mexe e OUTRO_CUPOM é trocado", async () => {
+    const pg = require("pg");
+    c = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await c.connect();
+    await c.query(raw.ddlRaw(schema));
+    d = new dst.DestinoPg(process.env.TEST_DATABASE_URL, schema);
+    await assert.rejects(d.cuponsCampanha(), { code: "42P01" });
+    await c.query(`CREATE VIEW ${schema}.cupons_campanha AS SELECT unnest(ARRAY['BACKTOLIV']) AS codigo`);
+    assert.deepEqual(await d.cuponsCampanha(), ["BACKTOLIV"]);
+    const gravar = async (cupons, mudar = (r) => r) => {
+      const ent = entradaCupom(cupons);
+      ent.reservas = ent.reservas.map(mudar);
+      await d.gravarReservas("lush_ipiranga", tr.transformar(ent).reservas);
+      const q = await c.query(`SELECT id_reserva::int AS id, cupom_codigo FROM ${schema}.reservas ORDER BY 1`);
+      return q.rows.map((r) => r.cupom_codigo);
+    };
+    const primeiro = ["BACKTOLIV", "OUTRO_CUPOM", null, "OUTRO_CUPOM"];
+    assert.deepEqual(await gravar(tr.listaCupons(["BACKTOLIV"])), primeiro);
+    assert.deepEqual(await gravar(tr.listaCupons(["BACKTOLIV"]), (r) => ({ ...r, cupom_codigo: null })), primeiro);
+    assert.deepEqual(await gravar(null), primeiro);
+    assert.deepEqual(await gravar(tr.listaCupons(["BACKTOLIV", FORA_DA_LISTA])), ["BACKTOLIV", FORA_DA_LISTA, null, "OUTRO_CUPOM"]);
   });
 });
