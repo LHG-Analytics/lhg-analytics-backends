@@ -164,6 +164,21 @@ LEFT JOIN tipoproduto tp ON tp.id = p.id_tipoproduto
 WHERE vl.id_locacaoapartamento = ANY($1::int[])
 ORDER BY vl.id_locacaoapartamento, sei.id`;
 
+/** Marcador do cupom que o site grava na observação: no início ou depois de "|". */
+const CUPOM_MARCADOR = String.raw`(?i)(?:^|\|)\s*CUPO[MN]\s*:`;
+/** "CUPOM: <código> (<descrição>)" ou "CUPON:", às vezes com "*" após o código; o grupo é o código. */
+const CUPOM_CODIGO = String.raw`(?i)(?:^|\|)\s*CUPO[MN]\s*:\s*([A-Za-z0-9_-]{2,40})(?=\s*(?:\(|\*|$))`;
+/** Marcador presente com código ilegível: nunca é um código válido (vira OUTRO_CUPOM). */
+export const CUPOM_ILEGIVEL = '?';
+/**
+ * Código do cupom (colunas de reserva com o alias r). Só reserva do site
+ * (origem 4) com desconto; sem marcador, NULL. A extração é feita aqui, na
+ * réplica: o texto da observação nunca sai do Automo. O código ainda é bruto:
+ * o que não está nas campanhas vira OUTRO_CUPOM antes de gravar (transformar).
+ */
+export const CUPOM_SQL = `CASE WHEN r.id_tipoorigemreserva = 4 AND r.desconto_reserva > 0 AND r.observacao ~ '${CUPOM_MARCADOR}'
+            THEN COALESCE(upper(substring(r.observacao from '${CUPOM_CODIGO}')), '${CUPOM_ILEGIVEL}') END`;
+
 /**
  * Reservas: as ligadas às locações $1, as com início na janela ($2 ≤ início < $3),
  * para pegar também canceladas e no-show (que não viram locação), e as CRIADAS
@@ -172,6 +187,7 @@ ORDER BY vl.id_locacaoapartamento, sei.id`;
  * desconto / (valor_deposito + desconto); o valorcontratado NÃO inclui o pacote.
  * Categoria reservada: a da reserva (id_categoriareserva, quase sempre vazia) ou
  * a ATUAL da suíte reservada.
+ * cupom_codigo: ver CUPOM_SQL (só o código sai da réplica).
  * programada_guia e valor_pago_site seguem o dashboard de Reservas
  * (bookings-canais.sql.ts): Guia agendado × imediato e, no site (origem 4), o
  * valor PAGO = lançamento RESERVA "cabeça" (sem id_contapagarreceber).
@@ -193,6 +209,7 @@ SELECT r.id::text AS id_reserva, r.id_locacaoapartamento::text AS loc, r.id_clie
        )::numeric(15,2)::text END AS valor_pago_site,
        r.desconto_reserva::numeric(15,2)::text AS desconto_reserva,
        r.valor_deposito::numeric(15,2)::text AS valor_deposito,
+       ${CUPOM_SQL} AS cupom_codigo,
        cr.id AS categoria_reservada_id, cr.descricao AS categoria_reservada
 FROM reserva r
 LEFT JOIN tipo_origem_reserva o ON o.id = r.id_tipoorigemreserva
