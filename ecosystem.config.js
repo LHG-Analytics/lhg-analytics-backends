@@ -84,7 +84,8 @@ module.exports = {
         WARMUP_ON_BOOT: process.env.WARMUP_ON_BOOT,
         WARMUP_ON_BOOT_DELAY_MS: process.env.WARMUP_ON_BOOT_DELAY_MS,
         // Vigia das réplicas: e-mail de "réplica atrasada" (a mesma chave do
-        // Resend do authentication). Sem RESEND_API_KEY, só o aviso nas telas.
+        // Resend do authentication). Só a produção (CACHE_PREFIX=prod) envia; nos
+        // outros ambientes, e sem RESEND_API_KEY, só o log e o aviso nas telas.
         RESEND_API_KEY: process.env.RESEND_API_KEY,
         ALERTA_REPLICA_PARA: process.env.ALERTA_REPLICA_PARA,
         ALERTA_REPLICA_DESLIGADO: process.env.ALERTA_REPLICA_DESLIGADO,
