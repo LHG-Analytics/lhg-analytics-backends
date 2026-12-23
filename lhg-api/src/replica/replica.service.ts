@@ -4,7 +4,8 @@
  *  - guarda o status, que as telas leem em GET /api/replicas ("dados até…");
  *  - avisa por e-mail (Resend): um aviso de atraso por unidade por DIA e um
  *    de "voltou ao normal". O estado dos avisos fica no Redis do cache, então
- *    um deploy/reinício não repete o aviso do dia.
+ *    um deploy/reinício não repete o aviso do dia. SÓ A PRODUÇÃO envia: nos
+ *    outros ambientes (dev, local) o aviso fica só no log, com ou sem chave.
  *
  * Ambiente:
  *   REPLICA_ATRASO_MAX_MIN   atraso que conta como problema (padrão 120)
@@ -23,6 +24,7 @@ import {
   StatusReplica,
   avaliar,
   decidir,
+  enviaEmail,
   montarEmail,
 } from './replica.regras';
 
@@ -60,7 +62,11 @@ export class ReplicaService implements OnApplicationBootstrap, OnModuleDestroy {
       this.logger.log('réplicas: vigia DESLIGADA (ALERTA_REPLICA_DESLIGADO)');
       return;
     }
-    const email = process.env.RESEND_API_KEY?.trim() && this.para.trim() ? 'com e-mail' : 'sem e-mail';
+    const email = !enviaEmail(this.cache.ambiente)
+      ? `sem e-mail: ambiente ${this.cache.ambiente}, só log`
+      : process.env.RESEND_API_KEY?.trim() && this.para.trim()
+        ? 'com e-mail'
+        : 'sem e-mail';
     this.logger.log(`réplicas: vigia ATIVA (atraso > ${this.atrasoMaxMin} min, ${email})`);
     const t1 = setTimeout(() => void this.verificar(), REPLICA_PRIMEIRA_MS);
     const t2 = setInterval(() => void this.verificar(), REPLICA_INTERVALO_MS);
@@ -112,7 +118,9 @@ export class ReplicaService implements OnApplicationBootstrap, OnModuleDestroy {
     const anterior = await this.cache.lerEstado<EstadoAlerta>(chave);
     const hoje = moment(this.agora()).tz('America/Sao_Paulo').format('YYYY-MM-DD');
     const { aviso, novo } = decidir(anterior, s, hoje);
-    if (aviso) {
+    if (aviso && !enviaEmail(this.cache.ambiente)) {
+      this.logger.log(`réplicas: aviso '${aviso}' só no log, ambiente ${this.cache.ambiente} não envia e-mail (${s.unidade})`);
+    } else if (aviso) {
       const ok = await this.enviar(montarEmail(aviso, s, this.cache.ambiente));
       // Sem envio, o estado não muda: tenta de novo no próximo ciclo.
       if (!ok) return;
